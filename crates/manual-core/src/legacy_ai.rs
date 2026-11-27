@@ -1,22 +1,27 @@
 //! Read-only compatibility for retired AI markup. Saving materializes visible prose.
 use regex::Regex;
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::LazyLock};
+
+static COMMENTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<!--\s*(?:/?ai:(?:task|generated|answer|draft|fact|depends|scenario))\b.*?-->").unwrap()
+});
+static IDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bid=(?:"([a-z][a-z0-9_-]*)"|'([a-z][a-z0-9_-]*)'|([a-z][a-z0-9_-]*))"#).unwrap()
+});
 
 pub(crate) fn plain_markdown(content: &str, generated: Option<&Path>) -> String {
-    let comments = Regex::new(r"(?s)<!--\s*(?:/?ai:(?:task|generated|answer|draft|fact|depends|audience|scenario))\b.*?-->").unwrap();
-    let ids = Regex::new(r#"\bid=(?:"([a-z][a-z0-9_-]*)"|'([a-z][a-z0-9_-]*)'|([a-z][a-z0-9_-]*))"#).unwrap();
     let fenced = crate::task::get_code_block_ranges(content);
     let inline = crate::task::get_inline_code_ranges(content, &fenced);
     let mut result = String::new();
     let mut cursor = 0;
-    for found in comments.find_iter(content) {
+    for found in COMMENTS.find_iter(content) {
         if crate::task::is_inside_ranges(&found.range(), &fenced) || crate::task::is_inside_ranges(&found.range(), &inline) { continue; }
         result.push_str(&content[cursor..found.start()]);
         // Old standalone instruction comments stored answers separately. Do not
         // insert a cached answer when an inline generated section already exists.
         let raw = found.as_str();
         if raw.starts_with("<!-- ai:task") && raw.contains('\n') && !raw.contains("prompt=") {
-            if let (Some(generated), Some(cap)) = (generated, ids.captures(raw)) {
+            if let (Some(generated), Some(cap)) = (generated, IDS.captures(raw)) {
                 let id = cap.get(1).or_else(||cap.get(2)).or_else(||cap.get(3)).unwrap().as_str();
                 let rest = &content[found.end()..];
                 let next_instruction = rest.find("<!-- ai:task").unwrap_or(rest.len());

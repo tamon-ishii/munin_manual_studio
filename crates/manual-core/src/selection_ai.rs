@@ -48,10 +48,6 @@ pub(crate) fn generate(root: &Path, page: &str, options: &str) -> Result<String,
         }else{crate::agent::agent_json(root,prompt,schema,&config.agent,&config.model)}
     };
     let consult = value["mode"].as_str() == Some("consult");
-    if value["include_screenshots"]==true&&!consult{
-        let result=crate::selection_capture::generate(root,page,&json!({"page":page,"instruction":instruction,"selected":selected,"document":document.content}),ask)?;
-        return candidate(&result);
-    }
     let task = if consult {
         "The user intends to rewrite the selected manuscript fragment. Discuss a concrete rewrite plan in response to their instruction, including suggested wording when helpful. Focus on how to improve this specific selected text, not general advice. Reply in the manuscript's language in the content field. This is the planning step before generating a replacement manuscript."
     } else {

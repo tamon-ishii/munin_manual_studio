@@ -75,7 +75,11 @@ pub fn usages(root: &Path) -> Result<BTreeMap<String, Vec<Value>>, String> {
     let mut seen: BTreeSet<String> = pages.iter().map(|(page, _)| page.clone()).collect();
     let mut index = crate::resource_index::ProjectIndex::scan(root)?;
     for file in &index.files {
-        if file.extension().is_some_and(|ext| ext == "md") {
+        if file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
             let page = file.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
             if seen.insert(page.clone()) { pages.push((page, file.clone())); }
         }

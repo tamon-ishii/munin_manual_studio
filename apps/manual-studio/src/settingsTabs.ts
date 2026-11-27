@@ -10,8 +10,12 @@ export function setupSettingsTabs(extraNodes?: { glossary?: Element[] }): (categ
     document.getElementById('project-general-settings'),
     document.getElementById('project-brief-settings'),
   ].filter((node): node is HTMLElement => Boolean(node));
+  const appearanceNodes = [
+    document.getElementById('toolbar-customization'),
+    dialog.querySelector('.display-settings'),
+  ].filter((node): node is HTMLElement => Boolean(node));
   const categories: {id: SettingsCategory;label: string;saveMode: string;nodes: Element[]}[] = [
-    {id:'appearance',label:'外観',saveMode:'即時反映・自動保存',nodes:Array.from(document.querySelectorAll('#panel-appearance > .card'))},
+    {id:'appearance',label:'外観',saveMode:'即時反映・自動保存',nodes:appearanceNodes},
     {id:'project',label:'プロジェクト',saveMode:'自動保存',nodes:projectNodes},
     {id:'text-ai',label:'文章・図のAI',saveMode:'自動保存',nodes:[document.getElementById('ai-connection-type')!.closest('.card')!]},
     {id:'glossary',label:'用語集',saveMode:'操作ごとに自動保存',nodes:glossaryNodes},

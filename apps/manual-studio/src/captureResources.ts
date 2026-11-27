@@ -1,6 +1,7 @@
 import {invoke} from '@tauri-apps/api/core';
 import {uiIcon, type UiIconName} from './uiIcons';
 import {confirmAction, featureDialog} from './imageDialogs';
+import {ThumbnailCache} from './thumbnailCache';
 
 export interface CaptureResource {
   id:string;name:string;created_at:string;revision:string;recorded:boolean;window_recapture?:boolean;missing?:boolean;pending?:string;
@@ -32,8 +33,10 @@ export function setupCaptureResources(options:Options) {
   let generation=0;let running=false;
   let pollPending=false;
   let refreshingCount=0;
+  const thumbnailCache=new ThumbnailCache(256);
+  const thumbKey=(root:string,r:Pick<CaptureResource,'id'|'revision'>,pending=false)=>`${root}:${r.id}:${r.revision}:${pending}`;
   const rpc=(action:string,json:Record<string,unknown>={},root=options.root())=>options.rpc(action,{json},root);
-  const observer=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){const img=e.target as HTMLImageElement;observer.unobserve(img);const root=options.root(),version=generation;void rpc('capture-resources-thumbnail',{id:img.dataset.id},root).then(src=>{if(root===options.root()&&version===generation)img.src=src;}).catch(()=>{img.alt='画像が見つかりません';});}},{root:list,rootMargin:'100px'});
+  const observer=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){const img=e.target as HTMLImageElement;observer.unobserve(img);const root=options.root(),version=generation,id=img.dataset.id!,key=img.dataset.thumbKey||`${root}:${id}::false`;void thumbnailCache.load(key,()=>rpc('capture-resources-thumbnail',{id},root)).then(src=>{if(root===options.root()&&version===generation)img.src=src;}).catch(()=>{img.alt='画像が見つかりません';});}},{root:list,rootMargin:'100px'});
   async function run(action:()=>Promise<void>){if(running)return;running=true;panel.setAttribute('aria-busy','true');try{await action();}catch(e){options.status(String(e),true);}finally{running=false;panel.removeAttribute('aria-busy');}}
   async function generate(id:string){const root=options.root();const d=JSON.parse(await rpc('capture-resources-generate',{id},root)) as {path:string};if(root!==options.root())throw Error('プロジェクトが切り替わりました。');return d.path;}
   async function recapture(target:{id:string}|{asset:string;page?:string}){
@@ -58,6 +61,8 @@ export function setupCaptureResources(options:Options) {
   }
   function render(){
     observer.disconnect();list.replaceChildren();
+    const root=options.root();
+    thumbnailCache.retain(root?[...items.map(r=>thumbKey(root,r,false)),...items.filter(r=>r.pending).map(r=>thumbKey(root,r,true))]:[]);
     const shown=items.filter(r=>(filter.value==='all'||(filter.value==='used')===(r.usages.length>0)));
     const unusedCount=items.filter(r=>r.usages.length===0).length;
     panel.querySelector('#capture-resource-count')!.textContent=`${shown.length} / ${items.length}件`;
@@ -79,7 +84,7 @@ export function setupCaptureResources(options:Options) {
     for(const r of shown){
       const card=document.createElement('article');card.className='capture-resource-card';card.dataset.captureResource=r.id;
       if(r.pending)card.classList.add('has-pending');
-      const img=document.createElement('img');img.alt=r.name||'撮影画像';img.title='原稿へドラッグ＆ドロップして挿入できます';img.dataset.id=r.id;img.width=240;img.height=150;observer.observe(img);
+      const img=document.createElement('img');img.alt=r.name||'撮影画像';img.title='原稿へドラッグ＆ドロップして挿入できます';img.dataset.id=r.id;img.dataset.thumbKey=thumbKey(root,r,false);img.width=240;img.height=150;observer.observe(img);
       const header=document.createElement('div');header.className='capture-resource-card-header';
       const title=document.createElement('strong');title.textContent=r.name||r.created_at;
       header.append(title);
@@ -98,7 +103,7 @@ export function setupCaptureResources(options:Options) {
         const {dialog,body}=featureDialog('再撮影の比較');
         dialog.classList.add('capture-comparison');
         const images=document.createElement('div');images.className='capture-comparison-images image-comparison-grid';
-        for(const [pending,label] of [[false,'現在'],[true,'再撮影候補']] as const){const figure=document.createElement('figure');const caption=document.createElement('figcaption');caption.textContent=label;const image=document.createElement('img');image.alt=label;image.src=await rpc('capture-resources-thumbnail',{id:r.id,pending},root);figure.append(caption,image);images.append(figure);}
+        for(const [pending,label] of [[false,'現在'],[true,'再撮影候補']] as const){const figure=document.createElement('figure');const caption=document.createElement('figcaption');caption.textContent=label;const image=document.createElement('img');image.alt=label;image.src=await thumbnailCache.load(thumbKey(root,r,pending),()=>rpc('capture-resources-thumbnail',{id:r.id,pending},root));figure.append(caption,image);images.append(figure);}
         const feedback=document.createElement('p');feedback.role='status';
         const actions=document.createElement('div');actions.className='actions dialog-actions';
         const cancel=document.createElement('button');cancel.type='button';cancel.textContent='キャンセル';cancel.onclick=()=>dialog.close();

@@ -1,11 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    path::PathBuf,
-};
+use std::{fs, path::PathBuf};
 use tauri::{Manager, State};
 
 mod clipboard_paths;
@@ -97,17 +93,15 @@ fn remove_workspace_history(app: tauri::AppHandle, root: String) -> Result<Vec<S
 }
 
 #[derive(Default)]
-struct HiddenStudioWindows(std::sync::Mutex<Vec<String>>);
+pub(crate) struct HiddenStudioWindows(std::sync::Mutex<Vec<String>>);
 
-#[tauri::command]
-fn hide_manual_studio(
-    app: tauri::AppHandle,
-    state: State<'_, HiddenStudioWindows>,
+pub(crate) fn hide_studio_windows(
+    app: &tauri::AppHandle,
+    state: &HiddenStudioWindows,
 ) -> Result<(), String> {
     let mut hidden = state.0.lock().map_err(|error| error.to_string())?;
     for (label, window) in app.webview_windows() {
         if (label == "main"
-            || label.starts_with("editor-")
             || label.starts_with("dialog-")
             || label.starts_with("proofreading-"))
             && window.is_visible().map_err(|error| error.to_string())?
@@ -121,10 +115,9 @@ fn hide_manual_studio(
     Ok(())
 }
 
-#[tauri::command]
-fn restore_manual_studio(
-    app: tauri::AppHandle,
-    state: State<'_, HiddenStudioWindows>,
+pub(crate) fn restore_studio_windows(
+    app: &tauri::AppHandle,
+    state: &HiddenStudioWindows,
 ) -> Result<(), String> {
     let mut hidden = state.0.lock().map_err(|error| error.to_string())?;
     // Retain labels when show fails so the next restore can retry.
@@ -167,6 +160,22 @@ fn restore_manual_studio(
 }
 
 #[tauri::command]
+fn hide_manual_studio(
+    app: tauri::AppHandle,
+    state: State<'_, HiddenStudioWindows>,
+) -> Result<(), String> {
+    hide_studio_windows(&app, &state)
+}
+
+#[tauri::command]
+fn restore_manual_studio(
+    app: tauri::AppHandle,
+    state: State<'_, HiddenStudioWindows>,
+) -> Result<(), String> {
+    restore_studio_windows(&app, &state)
+}
+
+#[tauri::command]
 async fn manual_request(
     app: tauri::AppHandle,
     request: serde_json::Value,
@@ -180,9 +189,9 @@ async fn manual_request(
             manual_core::window_capture::with_capture_preparation(
                 move || {
                     attempted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    hide_manual_studio(
-                        capture_app.clone(),
-                        capture_app.state::<HiddenStudioWindows>(),
+                    hide_studio_windows(
+                        &capture_app,
+                        capture_app.state::<HiddenStudioWindows>().inner(),
                     )?;
                     // Wait for the compositor to remove Studio before activating/capturing the target.
                     std::thread::sleep(std::time::Duration::from_millis(350));
@@ -193,7 +202,10 @@ async fn manual_request(
                     if native_worker::requires_worker(action) {
                         if native_worker::requires_hiding(action) {
                             attempted_capture.store(true, std::sync::atomic::Ordering::Relaxed);
-                            hide_manual_studio(app.clone(), app.state::<HiddenStudioWindows>())?;
+                            hide_studio_windows(
+                                &app,
+                                app.state::<HiddenStudioWindows>().inner(),
+                            )?;
                             std::thread::sleep(std::time::Duration::from_millis(350));
                         }
                         native_worker::request(request)
@@ -207,7 +219,7 @@ async fn manual_request(
             Err("処理中に予期しないエラーが発生しました。Munin Manual Studioへ戻ります。".into())
         });
         if restore_after_capture || attempted_capture.load(std::sync::atomic::Ordering::Relaxed) {
-            let restored = restore_manual_studio(app.clone(), app.state::<HiddenStudioWindows>());
+            let restored = restore_studio_windows(&app, app.state::<HiddenStudioWindows>().inner());
             match (result, restored) {
                 (Err(error), Err(restore_error)) => Err(format!(
                     "{error}\nMunin Manual Studioの再表示にも失敗しました: {restore_error}"
@@ -301,19 +313,6 @@ async fn choose_path(
             Ok(path.to_string_lossy().into_owned())
         }).transpose()
     }).await.map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn choose_image() -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        rfd::FileDialog::new()
-            .set_title("登録するPNGを選択")
-            .add_filter("PNG画像", &["png"])
-            .pick_file()
-            .map(|path| path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Serialize)]
@@ -442,79 +441,6 @@ async fn paste_clipboard_image(
 }
 
 #[tauri::command]
-async fn read_clipboard_image() -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let mut clipboard = match arboard::Clipboard::new() {
-            Ok(c) => c,
-            Err(_) => return Ok(None),
-        };
-
-        // 1. Try reading bitmap image directly
-        if let Ok(img_data) = clipboard.get_image() {
-            if img_data.width > 0 && img_data.height > 0 && !img_data.bytes.is_empty() {
-                let mut png_bytes = std::io::Cursor::new(Vec::new());
-                use image::ImageEncoder;
-                let encoder = image::codecs::png::PngEncoder::new_with_quality(
-                    &mut png_bytes,
-                    image::codecs::png::CompressionType::Fast,
-                    image::codecs::png::FilterType::Sub,
-                );
-                if encoder
-                    .write_image(
-                        &img_data.bytes,
-                        img_data.width as u32,
-                        img_data.height as u32,
-                        image::ExtendedColorType::Rgba8,
-                    )
-                    .is_ok()
-                {
-                    use base64::Engine;
-                    let base64_str =
-                        base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner());
-                    return Ok(Some(format!("data:image/png;base64,{base64_str}")));
-                }
-            }
-        }
-
-        // 2. Check if clipboard text contains an image file path or file:// URI (e.g. copied from file manager)
-        if let Ok(text) = clipboard.get_text() {
-            for raw_line in text.lines() {
-                let line = raw_line.trim();
-                let Some(path) = clipboard_paths::image_path(line) else {
-                    continue;
-                };
-                if path.is_file() {
-                    let ext = path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    if ["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(&ext.as_str()) {
-                        if let Ok(bytes) = std::fs::read(&path) {
-                            use base64::Engine;
-                            let mime = if ext == "svg" {
-                                "image/svg+xml"
-                            } else if ext == "jpg" || ext == "jpeg" {
-                                "image/jpeg"
-                            } else {
-                                &format!("image/{ext}")
-                            };
-                            let base64_str =
-                                base64::engine::general_purpose::STANDARD.encode(&bytes);
-                            return Ok(Some(format!("data:{mime};base64,{base64_str}")));
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(None)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
 async fn write_clipboard_text(text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut clipboard =
@@ -525,24 +451,6 @@ async fn write_clipboard_text(text: String) -> Result<(), String> {
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn open_output(root: String, output: Option<String>) -> Result<(), String> {
-    let root = PathBuf::from(root);
-    let target = output
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| manual_core::config::read_config(&root).output);
-    let output_dir = manual_core::platform::strip_windows_verbatim(
-        &manual_core::config::project_path(&root, &target)?,
-    );
-    if !output_dir.is_dir() {
-        return Err("出力先フォルダーがまだありません。先に「HTMLを作成」を実行してください。".into());
-    }
-    open::that(output_dir).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -639,42 +547,6 @@ async fn open_dialog_window(app: tauri::AppHandle, window: tauri::WebviewWindow,
     open_auxiliary_window(&app, &window, format!("dialog-{session}"), format!("dialog.html?session={session}"), &format!("{title} — Munin Manual Studio"), width.clamp(320.0, 2600.0), height.clamp(120.0, 1200.0))
 }
 
-#[tauri::command]
-fn open_editor(app: tauri::AppHandle, root: String, page: String) -> Result<(), String> {
-    use tauri::Manager;
-    manual_core::editor::read(&PathBuf::from(&root), &page)?;
-    let label = format!(
-        "editor-{:x}",
-        Sha256::digest(format!("{root}\n{page}").as_bytes())
-    );
-    if let Some(window) = app.get_webview_window(&label) {
-        return window.set_focus().map_err(|error| error.to_string());
-    }
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("editor", "1")
-        .append_pair("root", &root)
-        .append_pair("page", &page)
-        .finish();
-    let mut builder = tauri::WebviewWindowBuilder::new(
-        &app,
-        label,
-        tauri::WebviewUrl::App(format!("index.html?{query}").into()),
-    )
-    .title(format!("{page} — Munin Manual Studio"))
-    .disable_drag_drop_handler()
-    .inner_size(1250.0, 850.0);
-    if let Some(main) = app.config().app.windows.iter().find(|window| window.label == "main") {
-        if let Some(directory) = &main.data_directory {
-            builder = builder.data_directory(directory.clone());
-        }
-        if let Some(arguments) = &main.additional_browser_args {
-            builder = builder.additional_browser_args(arguments);
-        }
-    }
-    builder.build().map_err(|error| error.to_string())?;
-    Ok(())
-}
-
 fn main() {
     let mut args = std::env::args_os();
     let _ = args.next();
@@ -745,16 +617,12 @@ fn main() {
     tauri::Builder::default()
         .manage(HiddenStudioWindows::default())
         .invoke_handler(tauri::generate_handler![
-            markits_bridge::open_markits,
             markits_bridge::get_markits_capture_shortcut,
             markits_bridge::set_markits_capture_shortcut,
             markits_bridge::edit_markits_image,
             markits_bridge::capture_markits_image,
             markits_bridge::recapture_capture_resource,
             markits_bridge::adopt_capture_resource,
-            markits_bridge::markits_captures,
-            markits_bridge::import_markits_capture,
-            markits_bridge::import_markits_image,
             manual_request,
             load_workspace_history,
             record_workspace_history,
@@ -763,14 +631,10 @@ fn main() {
             restore_manual_studio,
             choose_project,
             choose_path,
-            choose_image,
-            read_clipboard_image,
             paste_clipboard_image,
             write_clipboard_text,
-            open_editor,
             open_proofreading_window,
             open_dialog_window,
-            open_output,
             open_project_file,
             open_output_html,
         ])

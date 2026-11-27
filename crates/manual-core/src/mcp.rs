@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     io::{self, BufRead, Write},
     path::Path,
 };
@@ -388,41 +389,138 @@ fn editor_request(
     )
 }
 
+fn item_matches_query(item: &Value, query: &str) -> bool {
+    ["name", "path", "id"].iter().any(|key| {
+        item[*key]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains(query)
+    }) || item["derived"].as_array().is_some_and(|derived| {
+        derived.iter().any(|entry| {
+            entry["path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains(query)
+        })
+    }) || item["usages"].as_array().is_some_and(|usages| {
+        usages.iter().any(|usage| {
+            usage["page"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains(query)
+                || usage["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(query)
+        })
+    })
+}
+
 fn find_images(root: &Path, query: &str) -> Result<Value, String> {
     let resources = crate::resources::list(root)?;
     let captures = crate::capture_resources::list(root)?;
     let query = query.trim().to_lowercase();
-    let mut matches = captures["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .chain(resources["items"].as_array().unwrap())
-        .filter(|item| {
-            ["name", "path", "id"].iter().any(|key| {
-                item[*key]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .contains(&query)
-            }) || item["usages"].as_array().is_some_and(|usages| {
-                usages.iter().any(|usage| {
-                    usage["page"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .contains(&query)
-                })
-            })
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut matched: Vec<Value> = Vec::new();
+
+    for item in captures["items"].as_array().into_iter().flatten() {
+        if !item_matches_query(item, &query) {
+            continue;
+        }
+        if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+            seen_ids.insert(id.to_string());
+        }
+        let mut first_path = item["path"].as_str().map(str::to_string);
+        if let Some(derived) = item["derived"].as_array() {
+            for entry in derived {
+                if let Some(p) = entry["path"].as_str().filter(|s| !s.is_empty()) {
+                    if first_path.is_none() {
+                        first_path = Some(p.to_string());
+                    }
+                    seen_paths.insert(p.to_string());
+                }
+            }
+        }
+        if let Some(usages) = item["usages"].as_array() {
+            for usage in usages {
+                if let Some(p) = usage["path"].as_str().filter(|s| !s.is_empty()) {
+                    if first_path.is_none() {
+                        first_path = Some(p.to_string());
+                    }
+                    seen_paths.insert(p.to_string());
+                }
+            }
+        }
+        let usages: Vec<_> = item["usages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(20)
+            .map(|usage| json!({"page": usage["page"], "line": usage["line"]}))
+            .collect();
+        matched.push(json!({
+            "name": item["name"],
+            "path": first_path,
+            "resource_id": item["id"],
+            "kind": item["kind"].as_str().unwrap_or("capture-resource"),
+            "missing": item["missing"],
+            "usages": usages
+        }));
+    }
+
+    for item in resources["items"].as_array().into_iter().flatten() {
+        if !item_matches_query(item, &query) {
+            continue;
+        }
+        let path_str = item["path"].as_str().unwrap_or_default();
+        if !path_str.is_empty() && seen_paths.contains(path_str) {
+            continue;
+        }
+        let item_id = item["id"].as_str().map(str::to_string).or_else(|| {
+            if path_str.is_empty() {
+                None
+            } else {
+                crate::capture_resources::cached_resource_id(root, path_str)
+                    .ok()
+                    .flatten()
+            }
         });
-    let items: Vec<_> = matches.by_ref().take(50).map(|item| {
-        let usages: Vec<_> = item["usages"].as_array().into_iter().flatten().take(20)
-            .map(|usage| json!({"page": usage["page"], "line": usage["line"]})).collect();
-        json!({
-            "name":item["name"],"path":item["path"],"resource_id":item["id"],
-            "kind":item["kind"].as_str().unwrap_or("capture-resource"),"missing":item["missing"],"usages":usages
-        })
-    }).collect();
-    Ok(json!({"items":items,"truncated":matches.next().is_some()}))
+        if let Some(id) = item_id.as_deref() {
+            if seen_ids.contains(id) {
+                continue;
+            }
+        }
+        if !path_str.is_empty() {
+            seen_paths.insert(path_str.to_string());
+        }
+        if let Some(id) = &item_id {
+            seen_ids.insert(id.clone());
+        }
+        let usages: Vec<_> = item["usages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(20)
+            .map(|usage| json!({"page": usage["page"], "line": usage["line"]}))
+            .collect();
+        matched.push(json!({
+            "name": item["name"],
+            "path": item["path"],
+            "resource_id": item["id"],
+            "kind": item["kind"].as_str().unwrap_or("capture-resource"),
+            "missing": item["missing"],
+            "usages": usages
+        }));
+    }
+
+    let truncated = matched.len() > 50;
+    matched.truncate(50);
+    Ok(json!({"items": matched, "truncated": truncated}))
 }
 
 fn serve(
@@ -493,4 +591,35 @@ fn serve(
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn find_images_deduplicates_capture_resource_and_derived_resource_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("docs")).unwrap();
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        let r = crate::capture_resources::register(root, &cursor.into_inner(), "Capture Screen")
+            .unwrap();
+        let derived = crate::capture_resources::generate(root, &r.id, None, None).unwrap();
+        fs::write(
+            root.join("docs/index.md"),
+            format!("# Index\n\n![Screen](../{})\n", derived.path),
+        )
+        .unwrap();
+
+        let res = find_images(root, "").unwrap();
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "capture resource and derived PNG must be deduplicated: {items:?}");
+        assert_eq!(items[0]["resource_id"], r.id);
+        assert_eq!(items[0]["path"], derived.path);
+    }
 }

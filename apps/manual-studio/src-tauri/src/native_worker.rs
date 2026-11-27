@@ -12,16 +12,8 @@ pub const FLAG: &str = "--manual-studio-native-worker";
 #[derive(Serialize, Deserialize)]
 enum Operation {
     Request(serde_json::Value),
-    WindowProcesses,
-    ObserveWindow { window: String, depth: usize },
     #[cfg(target_os = "linux")]
     ActivateWindow(String),
-    Capture {
-        depth: usize,
-        window: String,
-        destination: PathBuf,
-        close_after_capture: bool,
-    },
 }
 
 struct WorkDirectory(PathBuf);
@@ -61,7 +53,8 @@ fn execute(operation: Operation) -> Result<String, String> {
             .as_u64()
             .unwrap_or(300)
             .clamp(5, 1800),
-        _ => 60,
+        #[cfg(target_os = "linux")]
+        Operation::ActivateWindow(_) => 60,
     };
     run_child(
         &mut command,
@@ -122,19 +115,13 @@ pub fn requires_worker(action: &str) -> bool {
             | "list-accessible-windows"
             | "inspect-window"
             | "activate-window"
-            | "capture-window"
-            | "recapture"
             | "screenshots-recapture"
-            | "capture-source-auto"
             | "markits-capture"
     )
 }
 
 pub fn requires_hiding(action: &str) -> bool {
-    matches!(
-        action,
-        "capture-window" | "recapture" | "capture-source-auto" | "markits-capture"
-    )
+    action == "markits-capture"
 }
 
 pub fn run(dir: &Path) -> Result<(), String> {
@@ -146,55 +133,6 @@ pub fn run(dir: &Path) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         Operation::ActivateWindow(id) => manual_core::window_capture::activate_window(&id)
             .and_then(|window| serde_json::to_string(&window).map_err(|error| error.to_string())),
-        Operation::ObserveWindow { window, depth } => {
-            let _depth = markits::ui_elements::capture_depth_scope(depth);
-            manual_core::semantic_target::observe_window(&window)
-                .and_then(|elements| serde_json::to_string(&elements).map_err(|error| error.to_string()))
-        },
-        Operation::WindowProcesses => {
-            #[cfg(target_os = "linux")]
-            let windows = markits::ui_elements::capture_desktop_windows(0, 0);
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let windows = manual_core::window_capture::window_process_ids()?
-                .into_iter()
-                .map(|(id, pid)| markits::ui_elements::DetectedUiElement {
-                    role: "window".into(),
-                    name: None,
-                    window_id: Some(id),
-                    pid: Some(pid),
-                    x: 0.0,
-                    y: 0.0,
-                    width: 0.0,
-                    height: 0.0,
-                })
-                .collect::<Vec<_>>();
-            serde_json::to_string(&windows).map_err(|e| e.to_string())
-        }
-        Operation::Capture {
-            depth,
-            window,
-            destination,
-            close_after_capture,
-        } => {
-            let _depth = markits::ui_elements::capture_depth_scope(depth);
-            eprintln!("native capture: reading window pixels and UI metadata");
-            manual_core::window_capture::capture_window(
-            &window,
-            0,
-            &destination,
-            false,
-            Some(&window),
-        )
-        .map(|_| {
-            eprintln!("native capture: image saved");
-            if close_after_capture {
-                eprintln!("native capture: closing captured window");
-                let _ = manual_core::window_capture::close_window(&window);
-            }
-            eprintln!("native capture: complete");
-            String::new()
-        })
-        },
     };
     fs::write(
         dir.join("response.json"),

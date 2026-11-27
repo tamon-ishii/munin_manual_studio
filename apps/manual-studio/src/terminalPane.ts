@@ -1,7 +1,7 @@
+import "@xterm/xterm/css/xterm.css";
 import { uiIcon } from "./uiIcons";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { extractDelimitedResult, DELIMITER_START } from "./terminalOutputParser";
 import { currentTheme, type ThemeId } from "./theme";
 import { confirmAction } from "./imageDialogs";
 
@@ -23,7 +23,6 @@ export interface TerminalController {
   focus():void;
   kill(): Promise<void>;
   restart(): Promise<void>;
-  injectPrompt(prompt: string, timeoutMs?: number): Promise<string>;
   isConnected(): boolean;
   getSelection(): string;
   disconnectOnUnload(): void;
@@ -198,7 +197,6 @@ export function setupTerminalPane(
 ): TerminalController {
   const container = panelElement.querySelector<HTMLElement>("#terminal-container") || panelElement;
   const badge = panelElement.querySelector<HTMLElement>("#terminal-badge");
-  const agentLabel = panelElement.querySelector<HTMLElement>("#terminal-agent-name");
   const connectBtn = panelElement.querySelector<HTMLButtonElement>("#terminal-connect-btn");
   const autoReviewButton = panelElement.querySelector<HTMLButtonElement>("#terminal-auto-review");
   const agentSelect = panelElement.querySelector<HTMLSelectElement>("#terminal-cli-agent");
@@ -213,12 +211,8 @@ export function setupTerminalPane(
   let connectionState:'connected'|'stopped'|'starting'|'stopping'|'error'='stopped';
   let inputQueue=Promise.resolve();
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let pollDelayMs = 50;
   let isPolling = false;
-  let isPromptInjecting = false;
-  let promptAccumulator = "";
-  let promptResolver: ((value: string) => void) | null = null;
-  let promptRejecter: ((reason: unknown) => void) | null = null;
-  let promptTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
   const autoReviewAgents = new Set<string>();
   let restartingForApproval = false;
 
@@ -361,7 +355,7 @@ export function setupTerminalPane(
     connectionState=status;
     updateAutoReview();
     const labels = { connected: "接続中", stopped: "未接続", starting: "起動中", stopping: "終了中", error: "接続失敗" };
-    if (badge) { badge.className = `badge ${status}`; badge.innerHTML = `${uiIcon(status === "connected" ? "connect" : status === "starting" || status === "stopping" ? "refresh" : "disconnect")}<span>${labels[status]}</span>`; }
+    if (badge) { badge.className = `badge ${status}`; badge.textContent = labels[status]; }
     if(connectBtn){
       const disconnect=status==='connected'||status==='starting'||status==='error'&&ownerId!==null;
       const label=status==='stopping'?'切断中…':disconnect?'切断':'接続';
@@ -378,14 +372,23 @@ export function setupTerminalPane(
     options.onStatusChange?.(status, message);
   }
 
+  function nudgePoll(): void {
+    pollDelayMs = 30;
+    if (sessionId && !disposed && !isPolling) {
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = setTimeout(() => { void pollOutput(); }, 30);
+    }
+  }
+
   // Terminal input handler -> pty-write
   terminal.onData((data) => {
     if (!sessionId) return;
     const id=sessionId,root=sessionRoot,generation=sessionGeneration;
-    // Preserve arrow/Enter ordering, including answers during injected prompts.
+    // Preserve arrow/Enter ordering when user types rapidly.
     inputQueue=inputQueue.then(async()=>{
       if(disposed||generation!==sessionGeneration||id!==sessionId)return;
       await options.rpc("pty-write", { sessionId:id, data }, root);
+      nudgePoll();
     }).catch(err=>{
       if(stateNote){stateNote.textContent=`入力を送信できませんでした: ${String(err)}`;stateNote.hidden=false;}
       console.warn("Failed to write to terminal:",err);
@@ -405,28 +408,17 @@ export function setupTerminalPane(
     const readingSessionId = sessionId;
     const readingGeneration = sessionGeneration;
     isPolling = true;
+    let active = false;
     try {
       const raw = await options.rpc("pty-read", { sessionId: readingSessionId }, sessionRoot);
       if (readingGeneration !== sessionGeneration || readingSessionId !== sessionId || disposed) return;
       const res = JSON.parse(raw) as { data?: string; alive?: boolean; insert?: { id: string; action: string; arguments: Record<string, unknown>; expiresAt: number } };
       if (res.data) {
+        active = true;
         terminal.write(res.data);
-        if (isPromptInjecting) {
-          promptAccumulator += res.data;
-          const parsed = extractDelimitedResult(promptAccumulator);
-          if (parsed.completed && parsed.result !== undefined) {
-            if (promptTimeoutTimer) clearTimeout(promptTimeoutTimer);
-            promptTimeoutTimer = undefined;
-            const finalResult = parsed.result;
-            isPromptInjecting = false;
-            const resolve = promptResolver;
-            promptResolver = null;
-            promptRejecter = null;
-            resolve?.(finalResult);
-          }
-        }
       }
       if (res.insert && res.alive !== false) {
+        active = true;
         const { id, action, arguments: args, expiresAt } = res.insert;
         if (lastInsertion?.sessionId !== readingSessionId || lastInsertion.id !== id) {
           let result: Record<string, unknown>;
@@ -456,8 +448,9 @@ export function setupTerminalPane(
       // Ignore transient errors
     } finally {
       isPolling = false;
+      pollDelayMs = active ? 50 : pollDelayMs < 150 ? 150 : 300;
       if (sessionId && !disposed) {
-        pollTimer = setTimeout(() => { void pollOutput(); }, 50);
+        pollTimer = setTimeout(() => { void pollOutput(); }, pollDelayMs);
       }
     }
   }
@@ -472,9 +465,6 @@ export function setupTerminalPane(
     const spawningOwner = ownerId;
     const { command, args, label } = options.getCliCommand();
     const workingDirectory=options.getWorkingDirectory?.().trim()||root;
-    if (agentLabel) {
-      agentLabel.textContent = label;
-    }
 
     updateStatus("starting", `${label} を起動中…`);
 
@@ -501,6 +491,7 @@ export function setupTerminalPane(
       }
       sessionId = spawnedId;
       sessionRoot = root;
+      pollDelayMs = 50;
       if (sessionId) {
         updateStatus("connected");
         terminal.focus();
@@ -561,6 +552,7 @@ export function setupTerminalPane(
       const body = useBracketed ? `\x1b[200~${normalized}\x1b[201~` : normalized;
       const payload = submit ? `${body}\r` : body;
       await options.rpc("pty-write", { sessionId, data: payload }, options.getProjectRoot());
+      nudgePoll();
       terminal.focus();
     },
     fit() {
@@ -578,56 +570,6 @@ export function setupTerminalPane(
     async restart() {
       await spawnSession();
     },
-    injectPrompt(prompt: string, timeoutMs = 120_000): Promise<string> {
-      if (!sessionId) {
-        return Promise.reject(new Error("AIターミナルが接続されていません。再起動してください。"));
-      }
-      if (isPromptInjecting) {
-        return Promise.reject(new Error("現在別のAI処理がターミナルで実行中です。"));
-      }
-
-      return new Promise<string>((resolve, reject) => {
-        isPromptInjecting = true;
-        promptAccumulator = "";
-        promptResolver = resolve;
-        promptRejecter = reject;
-
-        const instruction = [
-          prompt.trim(),
-          "",
-          "【重要】生成した結果のみを出力してください。余分な解説や挨拶は含めないでください。",
-          `出力の最初の行にマーカー ${DELIMITER_START} を出力し、`,
-          "出力の最後の行に上記マーカーの START を END に置き換えた終了マーカーを出力してください。",
-          "",
-        ].join("\n");
-
-        promptTimeoutTimer = setTimeout(() => {
-          if (isPromptInjecting) {
-            isPromptInjecting = false;
-            const rejectFn = promptRejecter;
-            promptResolver = null;
-            promptRejecter = null;
-            void options.rpc("pty-write", { sessionId, data: "\x03" }, options.getProjectRoot()).catch(() => {});
-            rejectFn?.(new Error(`AIプロンプトの応答がタイムアウト（${Math.round(timeoutMs / 1000)}秒）しました。ターミナルの状態を確認してください。`));
-          }
-        }, timeoutMs);
-
-        const useBracketed = Boolean((terminal as any).modes?.bracketedPasteMode);
-        const dataToSend = useBracketed
-          ? `\x1b[200~${instruction}\x1b[201~\r`
-          : `${instruction}\n`;
-
-        options.rpc("pty-write", { sessionId, data: dataToSend }, options.getProjectRoot())
-          .catch((err) => {
-            if (promptTimeoutTimer) clearTimeout(promptTimeoutTimer);
-            isPromptInjecting = false;
-            const rejectFn = promptRejecter;
-            promptResolver = null;
-            promptRejecter = null;
-            rejectFn?.(err);
-          });
-      });
-    },
     getSelection(): string { return terminal.getSelection(); },
     isConnected(): boolean {
       return sessionId !== null;
@@ -644,7 +586,6 @@ export function setupTerminalPane(
     dispose() {
       disposed = true;
       void killSession().catch(() => {});
-      if (promptTimeoutTimer) clearTimeout(promptTimeoutTimer);
       if (pollTimer) clearTimeout(pollTimer);
       window.removeEventListener("manual-studio-theme-change", applyActiveTheme);
       window.removeEventListener("manual-studio-terminal-font-change", applyActiveFont);

@@ -13,13 +13,10 @@ import { DocumentPersistence, isRevisionConflict } from './documentPersistence';
 import { mergeDocumentChanges } from './selectableDiff';
 import {OperationTiming} from './operationTimings';
 import {showWorkspacePaths,showOperationTimings} from './workspaceSettings';
-import {applyReviewCorrections} from './reviewCorrections';
-import {showReaderReport,type ReaderReport} from './readerReview';
 import {configureTargetApplication,type TargetApplication} from './targetApplication';
 import {setupPathPickers,addPathBrowse} from './pathPicker';
 import { setupFileTabMenu, type FileTab } from './fileTabMenu';
 import { bindFloatingDetailsMenu } from './floatingMenu';
-import { AiProgressManager } from './aiProgressManager';
 import {documentImages,imageAtSelection,renderFigure,replaceDocumentImage,type DocumentImage} from './imagePresentation';
 import type {ResourceUsage} from './types';
 import { setupToolbarCustomization } from './toolbarCustomization';
@@ -29,7 +26,6 @@ import { setupMarkitsImages, cursorCapturePreference } from "./markitsImages";
 import {setupCaptureResources} from './captureResources';
 import { uiIcon } from './uiIcons';
 import { setupControlIcons } from './controlIcons';
-import { setAiPhase } from './workflowPresentation';
 import { readAiCredential, saveAiCredential, hasUnassignedAiCredential, assignLegacyAiCredential } from "./aiCredentials";
 import { applyEditorFontSize, isEditorFontSize, setupEditorFontSize } from "./editorFontSize";
 import { applyPreviewFontSize, isPreviewFontSize, setupPreviewFontSize } from "./previewFontSize";
@@ -54,11 +50,11 @@ import { showUnsavedChangesDialog } from "./unsavedChangesDialog";
 import { loadWorkspaceHistory, recordWorkspaceHistory, removeWorkspaceHistory, showWorkspaceHistory } from "./workspaceHistory";
 import { changeHeadingLevel, toggleStrikethrough, toggleTaskList, changeIndent, continueMarkdownList, type MarkdownEdit } from "./markdownAssists";
 import { applyTheme, currentTheme, initializeTheme, isThemeId, type ThemeId } from "./theme";
-import { aiErrorAdvice } from "./aiErrors";
-import { setupTerminalPane, type TerminalController } from "./terminalPane";
+import { aiErrorAdvice, type AiErrorAdvice } from "./aiErrors";
+import type { TerminalController } from "./terminalPane";
 import { emit } from "@tauri-apps/api/event";
 import "./style.css";
-import { captureInsertionContext, isInsertionCurrent, STALE_INSERTION_MESSAGE } from "./insertionContext";
+import { captureInsertionContext, formatAssetMarkdownPath, formatAssetMarkdownReference, isInsertionCurrent, STALE_INSERTION_MESSAGE } from "./insertionContext";
 import {setupManuscriptSearch} from './manuscriptSearch';
 import {setupManuscriptOutline} from './manuscriptOutline';
 import {showShortcutHelp} from './shortcutHelp';
@@ -112,7 +108,7 @@ const milkdown = setupMilkdownEditor(editor, message => status(message, true), s
 setupPreviewTheme(element<HTMLIFrameElement>("markdown-preview"));
 setupPreviewImageSizing(element<HTMLIFrameElement>("markdown-preview"), milkdown.host);
 const native = "__TAURI_INTERNALS__" in window;
-setupDialogDragging();
+if (!native) setupDialogDragging();
 const glossarySettings = setupGlossarySettings({
   rpc,
   getProjectRoot: () => projectRoot,
@@ -158,8 +154,6 @@ markitsCaptureKey.addEventListener('keydown',event=>{
 element('markits-capture-key-reset').addEventListener('click',()=>{markitsKeyEdited=true;markitsKey='Control+Shift+E';displayMarkitsKey();persistMarkitsCaptureKey();});
 document.getElementById('markits-capture-key-save')?.addEventListener('click',persistMarkitsCaptureKey);
 const params = new URLSearchParams(location.search);
-
-const detached = params.get("editor") === "1";
 initializeTheme();
 setupEditorFontSize(input("editor-font-size"), size => {
   if (native) void emit("manual-studio-editor-font-size-changed", size);
@@ -282,18 +276,12 @@ let busy = false;
 let previewRequestPending = false;
 let previewScrollWindow: Window | null = null;
 let syncingScroll = false;
-let progressTimer: ReturnType<typeof setInterval> | undefined;
-let progressPollTimer: ReturnType<typeof setInterval> | undefined;
-let progressRunning = false;
-let progressDisplayLogs: string[] = [];
-let progressConnection = "AI";
 let manualStudioHiddenForCapture = false;
 const expandedFolders = new Set<string>();
 let editHistory = new EditorHistory();
 let replayingHistory = false;
 let pendingEditorFocus = false;
 let busyButtonStates: Map<HTMLButtonElement, boolean> | null = null;
-if (detached) document.body.classList.add("detached");
 
 let layoutManager: WindowLayoutManager | null = null;
 {
@@ -359,7 +347,7 @@ function escape(value: unknown): string {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]!));
 }
 const statusHistory: Array<{ time: string; message: string; error: boolean }> = [];
-function showStudioToast(message: string, error = false): void {
+function showStudioToast(message: string, error = false, advice?: AiErrorAdvice | null): void {
   const stack = document.getElementById('studio-toast-stack');
   if (!stack) return;
   const toast = document.createElement('div');
@@ -368,6 +356,12 @@ function showStudioToast(message: string, error = false): void {
   const text = document.createElement('span');
   text.className = 'studio-toast-message';
   text.textContent = message;
+  if (advice) {
+    const note = document.createElement('span');
+    note.className = 'studio-toast-advice';
+    note.textContent = `${advice.title}。${advice.action}`;
+    text.append(note);
+  }
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'studio-toast-close';
@@ -379,7 +373,20 @@ function showStudioToast(message: string, error = false): void {
     toast.remove();
   };
   close.onclick = dismiss;
-  toast.append(text, close);
+  if (advice?.openSettings) {
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'studio-toast-action';
+    openBtn.textContent = 'AI設定を開く';
+    openBtn.onclick = () => {
+      dismiss();
+      selectSettingsCategory('text-ai');
+      chooseTab('settings');
+    };
+    toast.append(text, openBtn, close);
+  } else {
+    toast.append(text, close);
+  }
   stack.append(toast);
   while (stack.children.length > 4) stack.firstElementChild?.remove();
   timer = setTimeout(dismiss, error ? 8000 : 4000);
@@ -397,29 +404,9 @@ function status(message: string, error = false): void {
   const time = new Date().toLocaleTimeString("ja-JP", { hour12: false });
   statusHistory.unshift({ time, message, error });
   if (statusHistory.length > 50) statusHistory.length = 50;
-  if (error || /外部で更新|競合|失敗|保存しました|差し替えました|撮影リソース/.test(message)) {
-    showStudioToast(message, error);
-  }
   const advice = error ? aiErrorAdvice(message) : null;
-  const panel = document.getElementById("ai-error-advice");
-  if (advice && panel) {
-    panel.hidden = false;
-    panel.replaceChildren();
-    const textSpan = document.createElement("span");
-    textSpan.textContent = `${advice.title}。${advice.action}`;
-    panel.append(textSpan);
-    if (advice.openSettings) {
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.textContent = "AI設定を開く";
-      openBtn.style.marginLeft = "8px";
-      openBtn.onclick = () => {
-        selectSettingsCategory("text-ai");
-        chooseTab("settings");
-      };
-      panel.append(openBtn);
-    }
-    element("operation-progress").hidden = false;
+  if (error || /外部で更新|競合|失敗|保存しました|差し替えました|撮影リソース/.test(message)) {
+    showStudioToast(message, error, advice);
   }
 }
 element("status").addEventListener("click", () => {
@@ -447,205 +434,14 @@ element("status").addEventListener("click", () => {
   }
   body.append(list);
 });
-function renderProgressLog(): void {
-  const log = element<HTMLElement>("progress-log");
-  const followTail = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
-  log.textContent = progressDisplayLogs.join("\n");
-  if (followTail) log.scrollTop = log.scrollHeight;
-}
-function saveAiProgressLogs(): void {
-  if (!projectRoot) return;
-  try {
-    localStorage.setItem(`manual-studio-ai-logs:${projectRoot}`, JSON.stringify({
-      logs: progressDisplayLogs.slice(-200),
-      running: progressRunning,
-      stage: aiProgress.currentStage,
-      timestamp: Date.now(),
-    }));
-  } catch { /* LocalStorage error */ }
-}
-function loadAiProgressLogs(root: string): void {
-  try {
-    const raw = localStorage.getItem(`manual-studio-ai-logs:${root}`);
-    if (!raw) return;
-    const data = JSON.parse(raw) as { logs?: string[]; running?: boolean; stage?: string };
-    if (Array.isArray(data.logs) && data.logs.length > 0) {
-      progressDisplayLogs = [...data.logs];
-      if (data.running) {
-        progressDisplayLogs.push(`[${new Date().toLocaleTimeString("ja-JP", { hour12: false })}] アプリ再起動: 前回のAI処理は中断されました。`);
-        saveAiProgressLogs();
-      }
-      renderProgressLog();
-      element('operation-progress').dataset.running = 'false';
-      element('progress-track').hidden = true;
-      element('progress-label').textContent = '直近のAI実行ログ';
-      element('progress-note').textContent = data.running ? '前回の処理は中断されました。現在は実行していません。' : '保存された実行ログです。現在は実行していません。';
-      element('progress-elapsed').textContent = '';
-      element('progress-cancel').hidden = true;
-      element("progress-open").textContent = `直近のAI実行ログ (${progressDisplayLogs.length}件)`;
-      element("progress-open").hidden = false;
-    }
-  } catch { /* LocalStorage error */ }
-}
-const aiProgress = new AiProgressManager();
-function logProgress(message: string): void {
-  aiProgress.log(message);
-  progressDisplayLogs = aiProgress.logs;
-  element("progress-note").textContent = message;
-  renderProgressLog();
-  saveAiProgressLogs();
-}
-let progressInFlight: Promise<void> | undefined;
-let progressGeneration = 0;
-function logAiFailure(error: unknown): void {
-  aiProgress.recordFailure(error);
-  progressDisplayLogs = aiProgress.logs;
-  renderProgressLog();
-  saveAiProgressLogs();
-}
-function pollAgentProgress(): Promise<void> {
-  if (progressInFlight) return progressInFlight;
-  const generation = progressGeneration;
-  progressInFlight = readAgentProgress(generation).finally(() => { progressInFlight = undefined; });
-  return progressInFlight;
-}
-async function readAgentProgress(generation: number): Promise<void> {
-  try {
-    const result = JSON.parse(await rpc("agent-progress", {}, activeGenerationRoot || projectRoot)) as { logs: Array<{ time: string; message: string; detail?: string }>; total?: number };
-    if (generation !== progressGeneration) return;
-    if (aiProgress.recordAgentLogs(result.logs, result.total)) {
-      progressDisplayLogs = aiProgress.logs;
-      if (aiProgress.isRunning && result.logs.length) {
-        element("progress-note").textContent = aiProgress.currentStage;
-      }
-      renderProgressLog();
-      saveAiProgressLogs();
-    }
-  } catch { /* The progress endpoint can be briefly unavailable while the request starts. */ }
-}
 async function restoreManualStudioAfterCapture(force = false): Promise<void> {
   if (!native || (!manualStudioHiddenForCapture && !force)) return;
   await invoke("restore_manual_studio");
   manualStudioHiddenForCapture = false;
 }
-async function beginAiProgress(action: string, root: string, cliAgent?:string): Promise<void> {
-  ++progressGeneration;
-  if (progressInFlight) await progressInFlight;
-  try { await rpc("agent-progress-clear", {}, root); } catch { /* Progress logs are optional. */ }
-  startAiProgress(action,cliAgent);
-}
-function startAiProgress(action: string,cliAgent?:string): void {
-  ++progressGeneration;
-  const labels: Record<string, string> = { codex: "Codex", claude: "Claude Code", grok: "Grok Build", agy: "Agy" };
-  const agent = cliAgent || workspace?.config.agent || element<HTMLSelectElement>("ai-agent").value || "AI";
-  const connection=cliAgent?'cli':workspace?.config.connection_type;
-  progressConnection=connection==='api'?`API（${workspace?.config.model||'設定済みモデル'}）`:connection==='local_llm'?`ローカルAI（${workspace?.config.model||'設定済みモデル'}）`:labels[agent]||agent;
-  const operation = ({
-    draft: "原稿の下書きを生成中",
-    "draft-propose": "原稿の下書き候補を生成中",
-    "draft-plan": "操作計画の候補を生成中",
-    "operation-workbench": "操作・再撮影を実行中",
-    "document-review": "文章をレビュー・校正中",
-  } as Record<string, string>)[action] || "AI文書の候補を作成中";
-  activeGenerationRoot = projectRoot;
-  aiProgress.start({ connection: progressConnection, operation, root: projectRoot });
-  element("progress-label").textContent = `${progressConnection}で${operation}`;
-  progressRunning = true;
-  element('operation-progress').dataset.running = 'true';
-  element('progress-track').hidden = false;
-  element("ai-error-advice").hidden = true;
-  progressDisplayLogs = aiProgress.logs;
-  element("progress-track").classList.remove("progress-failed", "progress-completed");
-  element("progress-track").setAttribute("aria-valuetext", "実行中");
-  element("operation-progress").hidden = false;
-  element("progress-open").hidden = true;
-  element("progress-compact-cancel").hidden = true;
-  element<HTMLButtonElement>('progress-compact-cancel').disabled=false;
-  logProgress(`${progressConnection}で${operation}。処理を開始しました。`);
-  status(`${labels[agent] || agent}で${operation}…`);
-  const update = () => {
-    const elapsed = aiProgress.computeElapsed();
-    element("progress-elapsed").textContent = elapsed.formatted;
-    if (aiProgress.isRunning && elapsed.isWaitingLong) {
-      element("progress-note").textContent = elapsed.waitingMessage;
-    }
-    if (aiProgress.isRunning) {
-      element('progress-open').textContent = `${progressConnection}・${operation}・経過 ${elapsed.seconds}秒 — ${element('progress-note').textContent}`;
-    }
-  };
-  update();
-  if (progressTimer) clearInterval(progressTimer);
-  progressTimer = setInterval(update, 1000);
-  if (progressPollTimer) clearInterval(progressPollTimer);
-  progressPollTimer = setInterval(() => { void pollAgentProgress(); }, 750);
-}
-let activeGenerationRoot: string | null = null;
-let generationCancelRequest: Promise<void> | undefined;
-function cancelAiGeneration():void {
-  if (!activeGenerationRoot || generationCancelRequest) return;
-  element<HTMLButtonElement>("progress-cancel").disabled = true;
-  element<HTMLButtonElement>("progress-compact-cancel").disabled = true;
-  logProgress("中断を要求しました。実行中の処理を停止します。");
-  generationCancelRequest = aiProgress.requestCancel(root => rpc("agent-cancel", {}, root).then(() => {}));
-}
-element('progress-cancel').addEventListener('click',cancelAiGeneration);
-element('progress-compact-cancel').addEventListener('click',cancelAiGeneration);
-async function stopAiProgress(succeeded: boolean): Promise<void> {
-  const cancelPromise = generationCancelRequest;
-  generationCancelRequest = undefined;
-  if (cancelPromise) await cancelPromise;
-  const outcome = await aiProgress.stop();
-  await pollAgentProgress();
-  if (progressTimer) clearInterval(progressTimer);
-  if (progressPollTimer) clearInterval(progressPollTimer);
-  progressTimer = undefined;
-  progressPollTimer = undefined;
-  progressRunning = false;
-  element('operation-progress').dataset.running = 'false';
-  element('progress-track').hidden = true;
-  activeGenerationRoot = null;
-  element("progress-cancel").hidden = true;
-  element("progress-compact-cancel").hidden = true;
-  element('progress-open').textContent='AI実行ログを表示';
-  if (!succeeded && outcome.cancelled) {
-    element("progress-label").textContent = "AI処理を中断しました";
-    element("progress-track").classList.add("progress-failed");
-    element("progress-track").setAttribute("aria-valuetext", "中断");
-    logProgress("処理を中断しました。原稿は変更していません。再実行できます。");
-  } else if (!succeeded) {
-    element("progress-label").textContent = "AI処理に失敗しました";
-    element("progress-track").classList.add("progress-failed");
-    element("progress-track").setAttribute("aria-valuetext", "失敗");
-    logProgress(outcome.failure ? `処理に失敗しました: ${outcome.failure}` : "AI処理を完了できませんでした。実行ログを確認してください。");
-  } else {
-    element("progress-label").textContent = "AI処理が完了しました";
-    element("progress-track").classList.add("progress-completed");
-    element("progress-track").setAttribute("aria-valuetext", "完了");
-    logProgress("処理が完了しました。AI実行ログボタンから確認できます。");
-    element("operation-progress").hidden = true;
-    element("progress-open").hidden = false;
-  }
-}
-element("progress-dismiss").addEventListener("click", () => {
-  element("operation-progress").hidden = true;
-  element("progress-open").hidden = false;
-  element("progress-compact-cancel").hidden = !progressRunning;
-});
-element("progress-open").addEventListener("click", () => {
-  if (!progressRunning) {
-    element('operation-progress').dataset.running = 'false';
-    element('progress-track').hidden = true;
-    element('progress-label').textContent = '直近のAI実行ログ';
-    element('progress-note').textContent = '過去の実行ログです。現在は実行していません。';
-    element('progress-cancel').hidden = true;
-  }
-  element("operation-progress").hidden = false;
-  element("progress-open").hidden = true;
-  element("progress-compact-cancel").hidden = true;
-});
 async function rpc(action: string, options: Record<string, unknown> = {}, root = projectRoot): Promise<string> {
   const mergedOptions = { ...options };
-  const aiActions = new Set(["proofread-text", "draft", "draft-propose", "draft-plan", "operation-workbench", "fact-check", "scenario-save"]);
+  const aiActions = new Set(["proofread-text", "fact-check", "manuscript-fact-check", "impact-analysis", "operation-draft-generate", "derivative-generate", "translation-diff-plan", "translation-apply"]);
   if (aiActions.has(action) && mergedOptions.api_key === undefined) {
     mergedOptions.api_key = root === projectRoot ? readAiCredential(root, workspace?.config.endpoint_url || "") : "";
   }
@@ -997,6 +793,7 @@ function createHubOptions(): AiCollabHubOptions {
     sendToTerminal: async (opts) => {
       await openEditorSendToTerminal(opts);
     },
+    onRefreshWorkspace: () => refreshWorkspace(false, false),
     reportStatus: (message, isError) => status(message, isError),
   };
 }
@@ -1024,9 +821,14 @@ function updateTerminalHeaderIndicator(state = lastTerminalState, message?: stri
     chip.hidden = !dirName;
   }
 }
-function openManualTerminal(): void {
-  if (!terminalPanel || terminalController) return;
-  terminalController = setupTerminalPane(terminalPanel, {
+let terminalLoadingPromise: Promise<void> | null = null;
+let terminalPendingResizeFit = false;
+function openManualTerminal(): Promise<void> {
+  if (!terminalPanel || terminalController) return Promise.resolve();
+  if (terminalLoadingPromise) return terminalLoadingPromise;
+  terminalLoadingPromise = import("./terminalPane").then(({ setupTerminalPane }) => {
+    if (!terminalPanel || terminalController) return;
+    terminalController = setupTerminalPane(terminalPanel, {
     rpc,
     getProjectRoot: () => projectRoot,
     getCliCommand: getTerminalCliCommand,
@@ -1051,10 +853,9 @@ function openManualTerminal(): void {
       }
       if (action === 'insert-image' && typeof args.path === 'string') {
         const path = args.path;
-        const relative = relativeProjectAsset(path, page);
+        const relative = relativeAssetPath(path, page);
         const alt = typeof args.alt === 'string' ? args.alt : '撮影画像';
-        const description = alt.replace(/[\r\n]+/g, ' ').replace(/[\[\]\\]/g, '\\$&');
-        insertDocumentMarkdown(`![${description}](<${relative}>)`);
+        insertDocumentMarkdown(formatAssetMarkdownReference(path, relative, alt));
         return { page, output: path, inserted: true, saved: false };
       }
       if (action === 'preview-edit' || action === 'proofread') {
@@ -1097,11 +898,24 @@ function openManualTerminal(): void {
       return prepared.prompt;
     },
     onStatusChange: (state, message) => {
+      const previousState = lastTerminalState;
       updateTerminalHeaderIndicator(state, message);
       element<HTMLSelectElement>('terminal-cli-agent').disabled=['connected','starting','stopping'].includes(state);
       for(const id of ['terminal-directory-settings','terminal-working-directory','terminal-choose-directory','terminal-project-directory'])element<HTMLInputElement|HTMLButtonElement>(id).disabled=['connected','starting','stopping'].includes(state);
       if (state === 'connected') {
         void ensureTerminalSnapshot(projectRoot);
+      } else if ((state === 'stopped' || state === 'error') && previousState !== 'stopped' && previousState !== 'error') {
+        const snapRoot = projectRoot;
+        const snapId = terminalSnapshotId;
+        if (snapId && snapRoot) {
+          void refreshExternalSnapshotDiff().then((changes) => {
+            if (!terminalController?.isConnected() && projectRoot === snapRoot && terminalSnapshotId === snapId && changes.length === 0) {
+              void rpc('external-snapshot-clear', { id: snapId }, snapRoot).catch(() => {});
+              terminalSnapshotId = '';
+              terminalSnapshotRoot = '';
+            }
+          });
+        }
       }
       if (state === "error" && message) status(message, true);
       else if (state === "stopped" && message && message !== "未接続") status(message, /先にプロジェクト|失敗|できません/.test(message));
@@ -1115,8 +929,18 @@ function openManualTerminal(): void {
       }).catch(() => {});
     },
   });
+    if (terminalPendingResizeFit || (!terminalPanel.hidden && terminalPanel.getClientRects().length > 0)) {
+      terminalPendingResizeFit = false;
+      requestAnimationFrame(() => { terminalController?.fit(); if (activeWorkspaceTab === 'terminal') terminalController?.focus(); });
+    }
+  }).catch((error) => {
+    terminalLoadingPromise = null;
+    terminalPendingResizeFit = false;
+    status(`AIターミナルを読み込めませんでした: ${String(error)}`, true);
+  });
+  return terminalLoadingPromise;
 }
-window.addEventListener("manual-studio-terminal-open", openManualTerminal);
+window.addEventListener("manual-studio-terminal-open", () => { void openManualTerminal(); });
 element('terminal-directory-settings').addEventListener('click',()=>{
   setDialogError('terminal-directory-error');
   input('terminal-working-directory').value=terminalWorkingDirectory||projectRoot;
@@ -1268,7 +1092,7 @@ function openPanelDialog(panelId: string): void {
     settingsSiteThemePicker.setValue(workspace?.config.mkdocs.theme_style);
     settingsSiteThemePicker.setSiteName(workspace?.config.mkdocs.site_name ?? '');
   }
-  dlg.show();
+  dlg.showModal();
 }
 
 function tabToComponentId(name: string): string {
@@ -1288,9 +1112,9 @@ function chooseTab(name: string): void {
     if(!dialog.open)openPanelDialog('panel-settings');
     return;
   }
-  if (name === "brief" || name === "appearance" || name === "settings") {
+  if (name === "settings") {
     document.querySelectorAll<HTMLElement>("[data-tab]").forEach((button) => { button.classList.toggle("active", button.dataset.tab === name); });
-    openPanelDialog(`panel-${name}`);
+    openPanelDialog('panel-settings');
     return;
   }
   activeWorkspaceTab = name;
@@ -1301,9 +1125,14 @@ function chooseTab(name: string): void {
     document.querySelectorAll<HTMLElement>(".panel").forEach((panel) => { panel.hidden = panel.id !== `panel-${name}`; });
   }
   document.querySelectorAll<HTMLElement>("[data-tab]").forEach((button) => { button.classList.toggle("active", button.dataset.tab === name); });
+  if (name === "tree") void refreshFileTree();
   if (name === "editor") void renderPreview();
   if (name === "terminal") {
-    setTimeout(() => { terminalController?.fit();terminalController?.focus(); }, 50);
+    terminalPendingResizeFit = true;
+    void openManualTerminal().then(() => {
+      terminalPendingResizeFit = false;
+      setTimeout(() => { terminalController?.fit(); terminalController?.focus(); }, 50);
+    });
   }
 }
 interface OpenDocumentTab { document: Document; content: string; start: number; end: number; scroll: number; richScroll: number; history: EditorHistory; richState: ReturnType<typeof milkdown.captureState>; }
@@ -1687,7 +1516,6 @@ async function openPage(page: string, check = true, restored?: Document): Promis
   await renderPreview();
   previewNavigator.pushPage(page);
   chooseTab("editor");
-  loadReaderReviewSession(projectRoot, page);
 
 }
 function renderPages(): void {
@@ -2072,7 +1900,7 @@ async function handleEditDocumentImage(imageSource:string,img:HTMLImageElement):
     const imported=await markitsImages.editImage(imageSource,page);
     if(!imported||root!==projectRoot)return;
     if(selected&&page===documentState?.page&&editor.value===expected){
-      changeImageMarkdown(replaceDocumentImage(expected,selected,relativeProjectAsset(imported.path,page!)),expected);
+      changeImageMarkdown(replaceDocumentImage(expected,selected,relativeAssetPath(imported.path,page!)),expected);
       await milkdown.refreshImages();previewScheduler.invalidate();void renderPreview();
       status('MarkItsの完成画像へ参照を更新しました。');
     }else{
@@ -2209,10 +2037,10 @@ async function refreshOpenDocument(): Promise<void> {
   }
 }
 function refreshExternalChanges(): void {
-  void refreshFileTree();
+  if (!layoutManager || layoutManager.isPanelVisible('file-tree')) void refreshFileTree();
   void refreshOpenDocument();
   void captureDock.refreshVisible();
-  void refreshExternalSnapshotDiff();
+  if (terminalController?.isConnected()) void refreshExternalSnapshotDiff();
 }
 window.setInterval(refreshExternalChanges, 4000);
 document.addEventListener("visibilitychange", refreshExternalChanges);
@@ -2381,53 +2209,6 @@ function scheduleAiSave(): void {
   clearTimeout(aiSaveTimer);
   aiSaveTimer = setTimeout(() => { void saveAiSettings().catch(() => {}); }, 400);
 }
-async function ensureAiSettings(): Promise<void> {
-  if (!workspace) throw new Error("先にプロジェクトを開いてください。");
-  await saveAiSettings();
-  await saveBriefSettings();
-  const connectionType = element<HTMLSelectElement>("ai-connection-type").value;
-  const agentId = element<HTMLSelectElement>("ai-agent").value;
-  const model = input("ai-model").value.trim();
-  const endpointUrl = input("ai-endpoint-url").value.trim();
-  if (connectionType === "none") {
-    chooseTab("settings");
-    throw new Error("AI接続は未設定です。接続方式を選択してから実行してください。");
-  }
-
-  if (connectionType === "cli") {
-    const selected = workspace.agents.find((agent) => agent.id === agentId && agent.available);
-    if (!selected) {
-      chooseTab("settings");
-      throw new Error("利用できるAIのCLIがありません。CLIをインストールするか、ローカルLLM/API接続を選んでください。");
-    }
-  } else if (connectionType === "api") {
-    if (!endpointUrl && !input("ai-endpoint-url").placeholder) {
-      chooseTab("settings");
-      throw new Error("API接続のエンドポイントURLを入力してください（例: https://api.openai.com/v1）。");
-    }
-  }
-
-  const currentConnectionType = workspace.config.connection_type || "cli";
-  const currentEndpointUrl = workspace.config.endpoint_url || "";
-  const agentChanged = !workspace.has_config ||
-    workspace.config.agent !== agentId ||
-    workspace.config.model !== model;
-  if (
-    agentChanged ||
-    currentConnectionType !== connectionType ||
-    currentEndpointUrl !== endpointUrl
-  ) {
-    await rpc("save", {
-      agent: agentId, model, connection_type: connectionType,
-      endpoint_url: endpointUrl,
-    });
-    await refreshWorkspace();
-    renderSettings();
-    if (agentChanged && terminalController) {
-      await terminalController.kill();
-    }
-  }
-}
 async function openProject(root: string, check = true): Promise<void> {
 
   if (check && !await confirmAllDocumentTabs()) return;
@@ -2457,7 +2238,6 @@ async function openProject(root: string, check = true): Promise<void> {
   element('terminal-directory-settings').title = terminalWorkingDirectory;
   if (version !== projectRequestVersion) return;
   documentPersistence.state = null;
-  setAiPhase(element('ai-workflow-status'), 'idle');
   previewNavigator.setStatus('empty');
   previewScheduler.invalidate();
   editor.value = "";
@@ -2480,7 +2260,7 @@ async function openProject(root: string, check = true): Promise<void> {
   }
   element("workspace-name-label").textContent = root.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || root;
   element<HTMLDialogElement>("workspace-dialog").close();
-  renderPages(); renderSettings(); loadAiProgressLogs(root);
+  renderPages(); renderSettings();
   const docsPrefix = (loaded.config.docs || 'docs').replace(/\/$/, '') + '/';
   const normalizeSavedPage = (entry: string): string =>
     entry.startsWith(docsPrefix) && loaded.pages.includes(entry.slice(docsPrefix.length))
@@ -2528,7 +2308,7 @@ async function openProject(root: string, check = true): Promise<void> {
     }
   });
   if (restoredDocument) status(`プロジェクトを開きました。${restoredDocument.page}を編集できます。`);
-  if (!loaded.has_config && !detached) status("原稿の編集・保存・プレビューから始められます。AI接続は上部の「設定 → 文章・図のAI」で設定できます。");
+  if (!loaded.has_config) status("原稿の編集・保存・プレビューから始められます。AI接続は上部の「設定 → 文章・図のAI」で設定できます。");
 
 }
 function saveDocument(refresh = true): Promise<void> {
@@ -2542,79 +2322,40 @@ function saveFromEditor(refresh = true): Promise<void> {
 }
 async function runAction(action: string, options: Record<string, unknown> = {}, resultId?: string): Promise<void> {
   await savedBeforeOperation();
-  const isAiAction = action === "draft";
-  if (isAiAction) await ensureAiSettings();
-  if (isAiAction) {
-    activeGenerationRoot = projectRoot;
-    element("progress-cancel").hidden = false;
-    element<HTMLButtonElement>("progress-cancel").disabled = false;
-    await beginAiProgress(action, projectRoot);
-  }
-  if (isAiAction) logProgress("AIエージェントへ指示を送り、応答を待っています。");
-  status(isAiAction ? "AIを実行中…" : "処理中…");
-  let succeeded = false;
+  status("処理中…");
   let completionMessage = action === "build-zensical" ? "ZensicalでHTMLを作成しました。" :
     action === "build-mkdocs" ? "MkDocsでHTMLを作成しました。" :
     action === "build-single-html" ? "単一HTMLを作成しました。" :
     action === "recapture" || action === "capture-window" ? "画像を更新し、撮影元を保存しました。" : "処理が完了しました。";
   let completionHasError = false;
   try {
-    const actionRoot=projectRoot;
-    const output = await rpc(action, options,actionRoot);
-    if(actionRoot!==projectRoot)return;
-    if (isAiAction) { await pollAgentProgress(); logProgress("AIの応答を受け取りました。結果を反映しています。"); }
+    const actionRoot = projectRoot;
+    const output = await rpc(action, options, actionRoot);
+    if (actionRoot !== projectRoot) return;
     if (resultId) {
       let text = output;
       try {
         const parsed = JSON.parse(output);
         if (action === "quality-check") {
-          const issues=parsed.issues as Array<{page:string;tag?:string;severity?:string;message:string}>;
-          const errorCount=typeof parsed.error_count==='number'?parsed.error_count:issues.filter(i=>(i.severity||'error')==='error').length;
-          const warningCount=typeof parsed.warning_count==='number'?parsed.warning_count:issues.length-errorCount;
-          completionHasError=!parsed.passed;
-          completionMessage=parsed.passed
-            ? (warningCount>0?`公開前チェックに合格しました（警告 ${warningCount}件）。`:'公開前チェックに合格しました。')
-            : `公開前チェックでエラー ${errorCount}件${warningCount>0?`・警告 ${warningCount}件`:''}が見つかりました。`;
-          text=completionMessage+"\n"+issues.map(issue=>`${issue.page}${issue.tag?` · ${issue.tag}`:""}: ${issue.message}`).join("\n");
-        } else if (action === "capture-source-auto") {
-          const assigned = parsed.assigned as Array<{ id: string; title: string; kind: string }>;
-          const skipped = parsed.skipped as string[];
-          const warnings = parsed.warnings as Array<{ id: string; reason: string }>;
-          const captured = parsed.captured as string[];
-          const captureErrors = parsed.capture_errors as Array<{ id: string; reason: string }>;
-          text = [`撮影済み: ${captured.length}件`, ...captured.map((id) => `✓ ${id}`), `新しい撮影設定: ${assigned.length}件`,
-            ...assigned.map((entry) => `${entry.id} → ${entry.title}（${entry.kind === "scenario" ? "撮影手順あり" : "撮影元のみ"}）`),
-            ...(skipped.length ? [`未設定: ${skipped.join(", ")}`] : []),
-            ...captureErrors.map((entry) => `${entry.id}: 撮影できませんでした — ${entry.reason}`),
-            ...warnings.map((entry) => `${entry.id}: ${entry.reason}`)].join("\n");
-          if (captureErrors.length) {
-            completionHasError = true;
-            completionMessage = `画像${captured.length}件を撮影しました。${captureErrors.length}件は失敗しました。結果欄に理由を表示しています。`;
-          }
-          else if (captured.length === 0 && skipped.length) completionMessage = "撮影できる画像がありませんでした。対象アプリを開き、結果欄の未設定タスクを確認してください。";
-          else completionMessage = `画像${captured.length}件を撮影しました。`;
+          const issues = parsed.issues as Array<{ page: string; tag?: string; severity?: string; message: string }>;
+          const errorCount = typeof parsed.error_count === 'number' ? parsed.error_count : issues.filter(i => (i.severity || 'error') === 'error').length;
+          const warningCount = typeof parsed.warning_count === 'number' ? parsed.warning_count : issues.length - errorCount;
+          completionHasError = !parsed.passed;
+          completionMessage = parsed.passed
+            ? (warningCount > 0 ? `公開前チェックに合格しました（警告 ${warningCount}件）。` : '公開前チェックに合格しました。')
+            : `公開前チェックでエラー ${errorCount}件${warningCount > 0 ? `・警告 ${warningCount}件` : ''}が見つかりました。`;
+          text = completionMessage + "\n" + issues.map(issue => `${issue.page}${issue.tag ? ` · ${issue.tag}` : ""}: ${issue.message}`).join("\n");
         } else text = JSON.stringify(parsed, null, 2);
       } catch { /* Accessibility inspection returns text. */ }
       element(resultId).textContent = text;
-      if(action==='quality-check')renderQualityReport(element(resultId),JSON.parse(output),actionRoot);
+      if (action === 'quality-check') renderQualityReport(element(resultId), JSON.parse(output), actionRoot);
     }
-    if (action === "draft") {
-      await refreshWorkspace();
-      if (workspace?.pages.includes("index.md")) {
-        await openPage("index.md", false);
-        chooseTab("editor");
-      }
-    } else {
-      await refreshWorkspace(true);
-    }
+    await refreshWorkspace(true);
     status(completionMessage, completionHasError);
-    succeeded = true;
   } catch (error) {
-    if (isAiAction) { await pollAgentProgress(); logAiFailure(error); }
     if (resultId) element(resultId).textContent = `失敗: ${String(error)}`;
     throw error;
   } finally {
-    if (isAiAction) await stopAiProgress(succeeded);
     await restoreManualStudioAfterCapture().catch(() => {});
   }
 }
@@ -3543,12 +3284,18 @@ element('page-list').addEventListener('drop',event=>{
   event.preventDefault();event.stopPropagation();
   try{const source=JSON.parse(event.dataTransfer.getData('application/x-munin-file')) as {root:string;path:string};if(source.root===projectRoot&&typeof source.path==='string')void moveTreeFile(source.path,folder.dataset.folder);}catch{status('移動するファイルを選び直してください。',true);}
 });
-function relativeProjectAsset(asset: string, page: string): string {
-  const docs = workspace?.config.docs.replace(/\\/g,'/').replace(/\/$/,'') || 'docs';
-  const projectPage = docs === '.' || workspace?.project_entries.some(entry=>entry.path===page) ? page : `${docs}/${page}`;
-  const from = projectPage.split('/').slice(0,-1), to = asset.split('/');
-  while (from.length && to.length && from[0]===to[0]) { from.shift(); to.shift(); }
-  return '../'.repeat(from.length)+to.join('/');
+function relativeAssetPath(assetPath: string, page: string): string {
+  const docs = workspace?.config.docs.replace(/\\/g, '/').replace(/\/$/, '') || 'docs';
+  const normPage = page.replace(/\\/g, '/').replace(/^\/+/, '');
+  const pageRelative = docs === '.' || normPage.startsWith(`${docs}/`) || workspace?.project_entries.some(entry => entry.path === normPage)
+    ? normPage
+    : `${docs}/${normPage}`;
+  const from = pageRelative.split('/').filter(part => part && part !== '.').slice(0, -1);
+  const to = assetPath.replace(/\\/g, '/').split('/').filter(part => part && part !== '.');
+  let common = 0;
+  while (common < from.length && common < to.length && from[common] === to[common]) common++;
+  const up = from.length - common > 0 ? '../'.repeat(from.length - common) : '';
+  return up + to.slice(common).join('/');
 }
 for (const target of [editor,milkdown.host] as HTMLElement[]) {
   target.addEventListener('dragover',event=>{if(event.dataTransfer?.types.includes('application/x-munin-image')){event.preventDefault();event.dataTransfer.dropEffect='copy';}});
@@ -3571,7 +3318,7 @@ for (const target of [editor,milkdown.host] as HTMLElement[]) {
       if(!isInsertionCurrent(origin,insertionState())||activeImageTab)throw Error('原稿が変更されました。挿入位置を選び直してください。');
     }catch(error){status(String(error),true);return;}
     if(existing){
-      const next=replaceDocumentImage(expected,existing,relativeProjectAsset(asset.path,page),asset.screenshot_id);
+      const next=replaceDocumentImage(expected,existing,relativeAssetPath(asset.path,page),asset.screenshot_id);
       try{changeImageMarkdown(next,expected);void milkdown.refreshImages();status('画像の参照を置き換えました。説明と表示設定は保持しています。');}catch(error){status(String(error),true);}return;
     }
     const insert=(markdown:string)=>{
@@ -3581,7 +3328,7 @@ for (const target of [editor,milkdown.host] as HTMLElement[]) {
       status('画像の参照を挿入しました。');
     };
     if(asset.screenshot_id){void work(async()=>{insert(await rpc('screenshots-reference',{id:asset.screenshot_id,page},root));});}
-    else {const path=relativeProjectAsset(asset.path,page);insert(`![${(asset.path.split('/').at(-1)||'画像').replace(/[\[\]\\]/g,'\\$&')}](<${path}>)`);}
+    else {const rel=relativeAssetPath(asset.path,page);insert(formatAssetMarkdownReference(asset.path,rel));}
 
   },true);
 }
@@ -3742,21 +3489,7 @@ async function uploadMilkdownImage(file: File): Promise<string> {
     await new Promise<void>(resolve => setTimeout(resolve, 20));
   }
   if (!isInsertionCurrent(origin, insertionState())) throw new Error(STALE_INSERTION_MESSAGE);
-  return computeRelativeMarkdownPath(current.page, path, workspace?.config.docs || "docs");
-}
-
-function computeRelativeMarkdownPath(pagePath: string, assetPath: string, docsFolder = "docs"): string {
-  const pageRelative = docsFolder === "." || pagePath.startsWith(docsFolder + "/") ? pagePath : `${docsFolder}/${pagePath}`;
-  const pageDir = pageRelative.split("/").slice(0, -1);
-  const targetParts = assetPath.replace(/\\/g, "/").split("/").filter(part => part && part !== ".");
-  let common = 0;
-  while (common < pageDir.length && common < targetParts.length && pageDir[common] === targetParts[common]) {
-    common++;
-  }
-  const upCount = pageDir.length - common;
-  const up = upCount > 0 ? Array(upCount).fill("..").join("/") + "/" : "";
-  const rest = targetParts.slice(common).join("/");
-  return up + rest;
+  return relativeAssetPath(path, current.page);
 }
 function updateMarkdownInsertPreview(): void {
   if (!documentState) return;
@@ -3764,8 +3497,8 @@ function updateMarkdownInsertPreview(): void {
   const filename = input("image-save-filename").value.trim();
   const alt = input("image-save-alt").value.trim();
   const fullAssetPath = folder ? `${folder}/${filename}` : filename;
-  const relPath = computeRelativeMarkdownPath(documentState.page, fullAssetPath, workspace?.config.docs || "docs");
-  element("image-markdown-preview").textContent = `![${alt}](${relPath})`;
+  const relPath = relativeAssetPath(fullAssetPath, documentState.page);
+  element("image-markdown-preview").textContent = formatAssetMarkdownReference(fullAssetPath, relPath, alt);
 }
 function openImageSaveDialog(dataUrl: string, suggestedFilename?: string, defaultAlt?: string, replaceTarget: DocumentImage | null = null): void {
   if(!documentState)return;
@@ -3833,13 +3566,14 @@ element("image-save-form").addEventListener("submit", (event) => {
       pendingImageDataUrl = null;
       pendingImageReplace = null;
       pendingImageOwner = null;
-      const relPath = computeRelativeMarkdownPath(documentState!.page, fullAssetPath, workspace?.config.docs || "docs");
+      const relPath = relativeAssetPath(fullAssetPath, documentState!.page);
       if (replaceTarget) {
         pendingImageSelection = null;
         const expected = owner!.content;
+        const formattedPath = formatAssetMarkdownPath(relPath);
         const next = !replaceTarget.configured && replaceTarget.raw.startsWith("![")
           ? expected.slice(0, replaceTarget.start)
-            + `![${alt.replace(/[\[\]\\]/g, '\\$&')}](<${relPath}>${replaceTarget.caption ? ` "${replaceTarget.caption.replace(/["\\]/g, '\\$&')}"` : ''})`
+            + `![${alt.replace(/[\r\n]+/g, ' ').replace(/[\[\]\\]/g, '\\$&')}](${formattedPath}${replaceTarget.caption ? ` "${replaceTarget.caption.replace(/["\\]/g, '\\$&')}"` : ''})`
             + expected.slice(replaceTarget.end)
           : replaceDocumentImage(expected, { ...replaceTarget, alt }, relPath);
         changeImageMarkdown(next, expected);
@@ -3850,7 +3584,7 @@ element("image-save-form").addEventListener("submit", (event) => {
         status(`画像を ${fullAssetPath} に保存し、原稿の参照を差し替えました。`);
         return;
       }
-      const markdownCode = `![${alt}](${relPath})`;
+      const markdownCode = formatAssetMarkdownReference(fullAssetPath, relPath, alt);
       const start = selection.start;
       const end = selection.end;
       pendingImageSelection = null;
@@ -3925,9 +3659,9 @@ async function saveAndInsertImage(dataUrl: string, defaultFileType: string, past
 
     await rpc("save-asset", { path: fullAssetPath, data: dataUrl },owner.root);
     if(!allowImagePaste(paste))return;
-    const relPath = computeRelativeMarkdownPath(owner.page, fullAssetPath, workspace?.config.docs || "docs");
+    const relPath = relativeAssetPath(fullAssetPath, owner.page);
     const alt = filename.replace(/\.[^.]+$/, "");
-    const markdownCode = `![${alt}](${relPath})`;
+    const markdownCode = formatAssetMarkdownReference(fullAssetPath, relPath, alt);
     const start = owner.start;
     const end = owner.end;
     insertSourceImage(markdownCode, start, end);
@@ -4044,8 +3778,8 @@ async function tryNativeImagePaste(): Promise<boolean> {
       if (!result) return false;
       if (!allowImagePaste(paste)) return true;
       lastImagePasteTime = Date.now();
-      const relPath = computeRelativeMarkdownPath(documentState.page, result.filePath, workspace?.config.docs || "docs");
-      const markdownCode = `![${result.alt}](${relPath})`;
+      const relPath = relativeAssetPath(result.filePath, documentState.page);
+      const markdownCode = formatAssetMarkdownReference(result.filePath, relPath, result.alt);
       const start = paste.start;
       const end = paste.end;
       insertSourceImage(markdownCode, start, end);
@@ -4161,7 +3895,6 @@ element("ai-connection-type").addEventListener("change", scheduleAiSave);
 element("ai-key-migrate").addEventListener("click", () => {
   input("ai-api-key").value = assignLegacyAiCredential(projectRoot, input("ai-endpoint-url").value);
   element("ai-key-migrate").hidden = true;
-  scheduleAiSave();
 });
 element("ai-endpoint-url").addEventListener("input", () => {
   input("ai-api-key").value = readAiCredential(projectRoot, input("ai-endpoint-url").value);
@@ -4170,10 +3903,8 @@ element("ai-endpoint-url").addEventListener("input", () => {
 element("ai-api-key").addEventListener("input", () => {
   saveAiCredential(projectRoot, input("ai-endpoint-url").value, input("ai-api-key").value);
 });
-for (const id of ["ai-model", "ai-api-key"]) {
-  element(id).addEventListener("input", scheduleAiSave);
-  element(id).addEventListener("change", scheduleAiSave);
-}
+element("ai-model").addEventListener("input", scheduleAiSave);
+element("ai-model").addEventListener("change", scheduleAiSave);
 element("ai-save-retry").addEventListener("click", () => { void saveAiSettings().catch(() => {}); });
 themePicker.addEventListener("change", () => {
   if (!isThemeId(themePicker.value)) return;
@@ -4277,6 +4008,7 @@ function showSiteBuildRecovery(errorText: string, action: string): void {
     const engineSelect = element<HTMLSelectElement>('site-engine');
     engineSelect.value = 'build-single-html';
     try { localStorage.setItem('manual-studio-site-engine', engineSelect.value); } catch { /* Optional */ }
+    window.dispatchEvent(new CustomEvent('manual-studio-site-engine-change', { detail: engineSelect.value }));
     syncSiteWorkingDirectoryVisibility();
     clearSiteBuildRecovery();
     element<HTMLButtonElement>('build-site').click();
@@ -4299,9 +4031,19 @@ function syncSiteWorkingDirectoryVisibility(): void {
   element('site-working-directory-group').hidden = selectedEngine === 'build-single-html';
 }
 element('site-engine').addEventListener('change', () => {
-  try { localStorage.setItem('manual-studio-site-engine', element<HTMLSelectElement>('site-engine').value); } catch { /* Optional */ }
+  const next = element<HTMLSelectElement>('site-engine').value;
+  try { localStorage.setItem('manual-studio-site-engine', next); } catch { /* Optional */ }
+  window.dispatchEvent(new CustomEvent('manual-studio-site-engine-change', { detail: next }));
   clearSiteBuildRecovery();
   syncSiteWorkingDirectoryVisibility();
+});
+window.addEventListener('manual-studio-site-engine-change', (event) => {
+  const next = (event as CustomEvent<string>).detail;
+  const select = element<HTMLSelectElement>('site-engine');
+  if ((next === 'build-mkdocs' || next === 'build-zensical' || next === 'build-single-html') && select.value !== next) {
+    select.value = next;
+    syncSiteWorkingDirectoryVisibility();
+  }
 });
 {
   try {
@@ -4572,65 +4314,6 @@ updateSaveState();
   }
 }
 
-function saveReaderReviewSession(root: string, page: string, expected: string, report: ReaderReport): void {
-  try { localStorage.setItem(`manual-studio-reader-review:${root}:${page}`, JSON.stringify({ expected, report })); }
-  catch { /* LocalStorage error */ }
-}
-function loadReaderReviewSession(root: string, page: string): void {
-  reopenReaderReview = undefined;
-  try {
-    const raw = localStorage.getItem(`manual-studio-reader-review:${root}:${page}`);
-    if (!raw) return;
-    const data = JSON.parse(raw) as { expected: string; report: ReaderReport };
-    if (typeof data.expected === 'string' && Array.isArray(data.report?.issues) && data.report.issues.every(issue => Object.hasOwn(issue, 'replacement'))) {
-      installReaderReport(root, page, data.expected, data.report);
-    }
-  } catch { /* LocalStorage error */ }
-}
-let reopenReaderReview:(()=>boolean)|undefined;
-function installReaderReport(root:string,page:string,expected:string,result:ReaderReport):void {
-  const valid=()=>root===projectRoot&&documentState?.page===page&&editor.value===expected;
-  const apply=(findings:ReaderReport['issues'])=>{
-    if(busy)return;
-    void work(async()=>{
-      if(!valid())throw new Error('原稿が変更されました。レビューを実行し直してください。');
-      let changes:ReturnType<typeof applyReviewCorrections>;
-      try{changes=applyReviewCorrections(expected,result.issues,findings);}
-      catch(error){const alert=document.querySelector('#reader-review-results [role=alert]');if(alert)alert.textContent=String(error);throw error;}
-      if(!changes.applied)return;
-      const previousFilter=document.querySelector<HTMLSelectElement>('#reader-review-results select')?.value||'all';
-      if(preferredEditorView==='preview'){preferredEditorView='edit';applyEditorView();}
-      milkdown.showSource();
-      if(findings.length===1){const finding=findings[0];replaceMarkdown(finding.start,finding.end,finding.replacement!,0,finding.replacement!.length);}
-      else replaceMarkdown(0,expected.length,changes.content,0,0);
-      updateHistoryButtons();expected=editor.value;result.issues=changes.issues;
-      saveReaderReviewSession(root,page,expected,result);
-      document.querySelector<HTMLDialogElement>('#reader-review-results')?.close();reopenReaderReview?.();
-      const filter=document.querySelector<HTMLSelectElement>('#reader-review-results select');
-      if(filter){filter.value=previousFilter;filter.dispatchEvent(new Event('change'));}
-      status(`レビューの修正案 ${changes.applied}件を適用しました。`);
-    });
-  };
-  reopenReaderReview=()=>{
-    if(!valid())return false;
-    showReaderReport(result,valid,finding=>{
-      if(preferredEditorView==='preview'){preferredEditorView='edit';applyEditorView();}
-      switchToSourceWithReturnBanner();jumpToSource(editor,finding.start,finding.end);updateCursor();
-    },finding=>{
-      if(typeof finding.replacement!=='string'||finding.replacement===finding.quote)return;
-      const before=expected;
-      void(async()=>{
-        const decision=await reviewSelection(page,finding.quote,finding.replacement!,undefined,'',false);
-        if(decision.action!=='adopt'||decision.content===finding.quote)return;
-        if(!valid()||expected!==before||before.slice(finding.start,finding.end)!==finding.quote){
-          status('原稿が変更されました。レビューを実行し直してください。',true);return;
-        }
-        apply([{...finding,replacement:decision.content}]);
-      })().catch(error=>status(String(error),true));
-    },apply,setButtonDisabled);
-    return true;
-  };
-}
 element('reader-review').addEventListener('click',()=>{
   if(busy||!projectRoot||document.querySelector('#manuscript-check-dialog[open]'))return;
   const {dialog,body}=featureDialog('原稿チェック');
@@ -4661,16 +4344,6 @@ element('reader-review').addEventListener('click',()=>{
   };
   actionsRow.append(glossaryBtn);
   qualityElements.push(actionsRow);
-  if(reopenReaderReview){
-    const previous=document.createElement('button');
-    previous.type='button';
-    previous.textContent='以前のレビュー結果を表示';
-    previous.onclick=()=>{
-      dialog.close();
-      if(!reopenReaderReview?.())status('現在の原稿と一致するレビュー結果がありません。',true);
-    };
-    qualityElements.push(previous);
-  }
   mountManuscriptCheckTabs(dialog, body, qualityElements, createHubOptions(), 'quality');
   dialog.addEventListener('close',()=>element('manuscript-check-host').append(checks),{once:true});
 });
@@ -4707,7 +4380,7 @@ async function insertScreenshotHere():Promise<void>{
       if(!isInsertionCurrent(origin,insertionState())||activeImageTab)throw Error('原稿が変更されました。撮影リソース一覧から画像を挿入してください。');
     }else if(!await chooseImageDestination()||root!==projectRoot)return;
     if(!documentState)return;
-    insertDocumentMarkdown(`![撮影画像](<${relativeProjectAsset(path,documentState.page)}>)`);
+    insertDocumentMarkdown(formatAssetMarkdownReference(path, relativeAssetPath(path, documentState.page), '撮影画像'));
     await captureDock.refresh();outcome='success';
     status('撮影リソースを登録し、メタデータを除去した文書用画像を原稿に挿入しました。保存ボタンまたはCtrl/Cmd+Sで保存してください。');
   }catch(error){outcome='error';throw error;}

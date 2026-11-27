@@ -187,7 +187,7 @@ pub fn load(root: &Path) -> Result<GlossaryFile, String> {
     normalize_and_validate(&parsed)
 }
 
-pub fn save(root: &Path, input: &GlossaryFile) -> Result<GlossaryFile, String> {
+fn save_locked(root: &Path, input: &GlossaryFile) -> Result<GlossaryFile, String> {
     let normalized = normalize_and_validate(input)?;
     let path = project_path(root, GLOSSARY_PATH)?;
     if let Some(parent) = path.parent() {
@@ -200,6 +200,11 @@ pub fn save(root: &Path, input: &GlossaryFile) -> Result<GlossaryFile, String> {
     temp.as_file().sync_all().map_err(|error| error.to_string())?;
     temp.persist(&path).map_err(|error| error.to_string())?;
     Ok(normalized)
+}
+
+pub fn save(root: &Path, input: &GlossaryFile) -> Result<GlossaryFile, String> {
+    let _lock = crate::workflow::resource_lock(root, GLOSSARY_PATH)?;
+    save_locked(root, input)
 }
 
 pub fn query(root: &Path, search: &str, category: Option<&str>) -> Result<Value, String> {
@@ -240,6 +245,7 @@ pub fn upsert_term(
     if preferred_clean.is_empty() {
         return Err("正式表記（preferred）を指定してください。".into());
     }
+    let _lock = crate::workflow::resource_lock(root, GLOSSARY_PATH)?;
     let mut file = load(root)?;
     let mut updated = false;
     if let Some(existing) = file
@@ -278,7 +284,7 @@ pub fn upsert_term(
             source: "manual".to_string(),
         });
     }
-    let saved = save(root, &file)?;
+    let saved = save_locked(root, &file)?;
     let term = saved
         .terms
         .iter()

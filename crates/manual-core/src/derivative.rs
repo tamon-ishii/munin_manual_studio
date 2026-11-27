@@ -1,26 +1,54 @@
 //! Derivative document generation (FAQ, release notes, quickstart) and differential translation sync.
 use crate::{
-    config::{project_path, read_config},
+    config::{normalize_rel_path, project_path, read_config},
     glossary,
 };
 use regex::Regex;
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, sync::LazyLock};
 
 fn resolve_page_rel(root: &Path, page: &str) -> String {
     let config = read_config(root);
-    let clean = page.trim().replace('\\', "/");
-    if project_path(root, &clean).is_ok_and(|p| p.is_file()) || config.docs == "." {
+    let clean = normalize_rel_path(page);
+    let docs = normalize_rel_path(&config.docs);
+    if project_path(root, &clean).is_ok_and(|p| p.is_file()) || docs.is_empty() || docs == "." {
         clean
     } else {
-        format!("{}/{}", config.docs.trim_end_matches('/'), clean)
+        format!("{docs}/{clean}")
+    }
+}
+
+fn relative_from_dir(from_dir_rel: &str, target_rel: &str) -> String {
+    let from_clean = normalize_rel_path(from_dir_rel);
+    let to_clean = normalize_rel_path(target_rel);
+    let from_parts: Vec<_> = if from_clean.is_empty() || from_clean == "." {
+        Vec::new()
+    } else {
+        Path::new(&from_clean).components().collect()
+    };
+    let to_parts: Vec<_> = Path::new(&to_clean).components().collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts: Vec<String> = vec!["..".into(); from_parts.len() - common];
+    for comp in &to_parts[common..] {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        to_clean.replace(' ', "%20")
+    } else {
+        parts.join("/").replace(' ', "%20")
     }
 }
 
 fn extract_alerts(content: &str) -> Vec<(String, String)> {
-    let re = Regex::new(r"(?m)^>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*\n((?:>.*\n?)+)").unwrap();
+    static ALERT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*\n((?:>.*\n?)+)").unwrap()
+    });
     let mut items = Vec::new();
-    for cap in re.captures_iter(content) {
+    for cap in ALERT_RE.captures_iter(content) {
         let kind = cap[1].to_string();
         let body: String = cap[2]
             .lines()
@@ -36,10 +64,10 @@ fn extract_alerts(content: &str) -> Vec<(String, String)> {
 }
 
 fn extract_headings_and_steps(content: &str) -> (String, Vec<String>, Vec<String>) {
+    static STEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\d+\.\s+(.+)$").unwrap());
     let mut title = String::new();
     let mut headings = Vec::new();
     let mut steps = Vec::new();
-    let step_re = Regex::new(r"^\s*\d+\.\s+(.+)$").unwrap();
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(h1) = trimmed.strip_prefix("# ") {
@@ -48,7 +76,7 @@ fn extract_headings_and_steps(content: &str) -> (String, Vec<String>, Vec<String
             }
         } else if let Some(h2) = trimmed.strip_prefix("## ") {
             headings.push(h2.trim().to_string());
-        } else if let Some(cap) = step_re.captures(trimmed) {
+        } else if let Some(cap) = STEP_RE.captures(trimmed) {
             steps.push(cap[1].trim().to_string());
         }
     }
@@ -69,6 +97,8 @@ pub fn generate_derivative(
         return Err(format!("未対応の派生種別です: {kind}（faq / release-notes / quickstart）"));
     }
 
+    let config = read_config(root);
+    let docs_dir = normalize_rel_path(&config.docs);
     let mut source_blocks = Vec::new();
     let mut markdown = String::new();
 
@@ -81,6 +111,7 @@ pub fn generate_derivative(
 
     for raw_page in pages {
         let rel = resolve_page_rel(root, raw_page);
+        let link_rel = relative_from_dir(&docs_dir, &rel);
         let path = project_path(root, &rel)?;
         let content = fs::read_to_string(&path)
             .map_err(|e| format!("原稿を読み込めません ({rel}): {e}"))?;
@@ -89,6 +120,7 @@ pub fn generate_derivative(
         let label = if title.is_empty() { rel.clone() } else { title };
         source_blocks.push(json!({
             "page": rel,
+            "link": link_rel,
             "title": label,
             "headings": headings,
             "alerts": alerts,
@@ -107,12 +139,12 @@ pub fn generate_derivative(
                 } else if !headings.is_empty() {
                     for h in headings.iter().take(4) {
                         markdown.push_str(&format!(
-                            "### Q. {h} はどのように行いますか？\n\n詳細は [{label}]({rel}) を参照してください。\n\n"
+                            "### Q. {h} はどのように行いますか？\n\n詳細は [{label}]({link_rel}) を参照してください。\n\n"
                         ));
                     }
                 } else {
                     markdown.push_str(&format!(
-                        "### Q. {label} の使い方は？\n\n[{label}]({rel}) の手順を参照してください。\n\n"
+                        "### Q. {label} の使い方は？\n\n[{label}]({link_rel}) の手順を参照してください。\n\n"
                     ));
                 }
             }
@@ -134,7 +166,7 @@ pub fn generate_derivative(
                         markdown.push_str(&format!("{}. **{h}** を確認します。\n", i + 1));
                     }
                     if headings.is_empty() {
-                        markdown.push_str(&format!("1. [{label}]({rel}) の内容を確認します。\n"));
+                        markdown.push_str(&format!("1. [{label}]({link_rel}) の内容を確認します。\n"));
                     }
                 } else {
                     for (i, s) in steps.iter().take(6).enumerate() {
@@ -352,6 +384,32 @@ mod tests {
         let quick = generate_derivative(root.path(), "quickstart", &["docs/setup.md".into()], false).unwrap();
         assert_eq!(quick["suggested_page"], "quickstart.md");
         assert!(quick["markdown"].as_str().unwrap().contains("1. アプリを起動します。"));
+    }
+
+    #[test]
+    fn derivative_links_are_relative_to_docs_directory() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("docs/sub")).unwrap();
+        fs::write(root.path().join("docs/setup.md"), "# Setup\n\n## Steps\nBody\n").unwrap();
+        fs::write(root.path().join("docs/sub/nested.md"), "# Nested\n\nBody\n").unwrap();
+        fs::write(root.path().join("README.md"), "# Root Readme\n\nOverview\n").unwrap();
+
+        let faq = generate_derivative(
+            root.path(),
+            "faq",
+            &[
+                "docs/setup.md".into(),
+                "docs/sub/nested.md".into(),
+                "README.md".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        let md = faq["markdown"].as_str().unwrap();
+        assert!(md.contains("[Setup](setup.md)"), "{md}");
+        assert!(!md.contains("(docs/setup.md)"), "{md}");
+        assert!(md.contains("[Nested](sub/nested.md)"), "{md}");
+        assert!(md.contains("[Root Readme](../README.md)"), "{md}");
     }
 
     #[test]

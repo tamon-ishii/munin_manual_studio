@@ -1,5 +1,4 @@
 //! Documentation authoring, capture, scenarios, and publication shared by independent hosts.
-pub use moduleloom_analysis::{analyze_directory, mkdocs};
 
 pub mod agent;
 pub mod audience;
@@ -11,7 +10,6 @@ pub mod capture_validation;
 pub mod config;
 mod operation_settings;
 pub mod context;
-pub mod deps;
 mod desktop_scenario;
 pub mod semantic_target;
 pub mod visual_target;
@@ -27,10 +25,8 @@ mod gfm;
 mod manuscript_tools;
 mod file_move;
 mod manuscript_git;
-pub mod fact;
 mod legacy_ai;
 mod selection_ai;
-mod selection_capture;
 mod document_review;
 mod draft_review;
 mod rich_template;
@@ -53,18 +49,12 @@ mod markits_scene;
 pub mod resources;
 mod resource_index;
 pub mod task;
-pub mod template;
 pub mod window_capture;
 pub mod workflow;
 mod workspace;
 
-#[cfg(test)]
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-#[cfg(test)]
-use serde::Serialize;
 
 use config::{project_path, read_config};
 #[cfg(test)]
@@ -164,7 +154,6 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
         "preview-asset",
         "save",
         "draft",
-        "init-template",
         "template-guide",
         "build",
         "build-mkdocs",
@@ -172,9 +161,6 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
         "build-single-html",
         "build-audience",
         "save-html-output",
-        "deps",
-        "impact",
-        "context",
         "markits-render",
         "markits-capture",
         "list-windows",
@@ -252,13 +238,10 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
     let mut format_opt: Option<&str> = None;
     let mut mkdocs_settings_opt: Option<&str> = None;
     let mut body_opt: Option<&str> = None;
-    let mut ref_opt: Option<&str> = None;
     let mut json_opt: Option<&str> = None;
     let mut input_opt: Option<&str> = None;
     let mut window_opt: Option<&str> = None;
     let mut targets_opt: Option<&str> = None;
-    let mut template_opt: Option<&str> = None;
-    let mut clear_flag = false;
     let mut audience_opt: Option<&str> = None;
     let mut engine_opt: Option<&str> = None;
     let mut path_opt: Option<&str> = None;
@@ -288,8 +271,6 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
             "--docs" => docs_opt = Some(*value),
             "--output" => output_opt = Some(*value),
             "--targets" => targets_opt = Some(*value),
-            "--template" => template_opt = Some(*value),
-            "--clear" => clear_flag = true,
             "--detect-ui" => detect_ui_flag = true,
             "--crop" => crop_flag = true,
             "--crop-margin" => crop_margin_opt = Some(*value),
@@ -318,7 +299,6 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
             "--format" => format_opt = Some(*value),
             "--mkdocs-settings" => mkdocs_settings_opt = Some(*value),
             "--body" => body_opt = Some(*value),
-            "--git-ref" | "--ref" => ref_opt = Some(*value),
             "--json" => json_opt = Some(*value),
             "--input" => input_opt = Some(*value),
             "--window" => window_opt = Some(*value),
@@ -634,14 +614,6 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
             serde_json::to_string(&state_val).map_err(|e| e.to_string())
         }
         "template-guide" => Ok(crate::rich_template::guide().to_string()),
-        "init-template" => {
-            let tmpl_type = template_opt.unwrap_or("manual");
-            template::init_template(
-                root, tmpl_type, clear_flag, docs_opt, output_opt, agent_opt, model_opt,
-            )?;
-            let state_val = get_state(root)?;
-            serde_json::to_string(&state_val).map_err(|e| e.to_string())
-        }
         "build" | "build-mkdocs" | "build-zensical" | "build-single-html" => {
             let engine = match action {
                 "build-zensical" => builder::SiteEngine::Zensical,
@@ -688,18 +660,6 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
                 working_directory_opt,
             )?;
             Ok(res.to_string())
-        }
-        "deps" => {
-            let graph = deps::build_manual_dependency_graph(root, &templates_path)?;
-            serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())
-        }
-        "impact" => {
-            let report = deps::analyze_git_impact(root, ref_opt)?;
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
-        }
-        "context" => {
-            let ctx = context::build_application_context(root);
-            serde_json::to_string_pretty(&ctx).map_err(|e| e.to_string())
         }
         "markits-render" => {
             let mut json_content = if let Some(j) = json_opt {
@@ -931,15 +891,7 @@ pub fn request(request: serde_json::Value) -> Result<String, String> {
     let page = || options["page"].as_str().ok_or("原稿を指定してください。");
     if matches!(action,"execution-begin"|"execution-checkpoint"|"execution-finish"|"execution-resume"){return Err(format!("AIタグ機能は廃止されました: {action}"));}
     let workflow_result = match action {
-        "execution-begin" => Some(workflow::begin(project, page()?, &options["json"])),
-        "execution-checkpoint" => Some(workflow::checkpoint(project, id()?, &options["json"])),
-        "execution-finish" => Some(workflow::finish(
-            project,
-            id()?,
-            options["rollback"].as_bool().unwrap_or(false),
-        )),
         "execution-history" => Some(workflow::history(project, options["page"].as_str())),
-        "execution-resume" => Some(workflow::resume(project, id()?)),
         "execution-entry" => Some(
             workflow::load(project, id()?)
                 .and_then(|run| serde_json::to_value(run).map_err(|e| e.to_string())),
@@ -1102,59 +1054,6 @@ pub fn request(request: serde_json::Value) -> Result<String, String> {
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     run(Path::new(root), action, &options)
-}
-
-#[cfg(test)]
-#[derive(Serialize)]
-struct ImpactPlan {
-    impact: deps::ImpactReport,
-    generate_tasks: Vec<String>,
-    manual_tasks: Vec<String>,
-    approved_tasks: Vec<String>,
-    page_only: Vec<String>,
-}
-
-#[cfg(test)]
-fn plan_impacted_tasks(impact: deps::ImpactReport, all_tasks: &[task::Task]) -> ImpactPlan {
-    let affected: HashSet<&str> = impact
-        .impacted_pages
-        .iter()
-        .flat_map(|page| page.impacted_tasks.iter().map(String::as_str))
-        .collect();
-    let mut generate_tasks = Vec::new();
-    let mut manual_tasks = Vec::new();
-    let mut approved_tasks = Vec::new();
-    for task in all_tasks {
-        if !affected.contains(task.id.as_str()) {
-            continue;
-        }
-        if task.status == "approved" {
-            approved_tasks.push(task.id.clone());
-        } else if task.kind == "screenshot" {
-            manual_tasks.push(task.id.clone());
-        } else if task.kind == "text" || task.kind == "diagram" {
-            generate_tasks.push(task.id.clone());
-        } else {
-            manual_tasks.push(task.id.clone());
-        }
-    }
-    let mut page_only: Vec<String> = impact
-        .impacted_pages
-        .iter()
-        .filter(|page| page.impacted_tasks.is_empty())
-        .map(|page| page.path.clone())
-        .collect();
-    generate_tasks.sort();
-    manual_tasks.sort();
-    approved_tasks.sort();
-    page_only.sort();
-    ImpactPlan {
-        impact,
-        generate_tasks,
-        manual_tasks,
-        approved_tasks,
-        page_only,
-    }
 }
 
 #[cfg(test)]
@@ -1382,379 +1281,6 @@ mod tests {
     }
 
     #[test]
-    fn test_init_template_manual() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        template::init_template(root, "manual", false, None, None, None, None).unwrap();
-
-        let setting = root.join("manual_setting.json");
-        assert!(setting.is_file());
-
-        let docs = root.join("docs");
-        assert!(docs.join("index.md").is_file());
-        assert!(docs.join("quickstart.md").is_file());
-        assert!(docs.join("features.md").is_file());
-        assert!(docs.join("settings.md").is_file());
-
-        let state = get_state(root).unwrap();
-        assert!(state.get("tasks").is_none());
-        assert!(!fs::read_to_string(docs.join("index.md")).unwrap().contains("ai:task"));
-    }
-
-    #[test]
-    fn test_init_template_action_passes_options_and_returns_state() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        let raw = run(
-            root,
-            "init-template",
-            &[
-                ("--template", "manual"),
-                ("--docs", "guide"),
-                ("--output", "published"),
-                ("--agent", "claude"),
-                ("--model", "test-model"),
-            ],
-        )
-        .unwrap();
-        let state: serde_json::Value = serde_json::from_str(&raw).unwrap();
-
-        assert_eq!(state["has_config"], true);
-        assert_eq!(state["config"]["docs"], "guide");
-        assert_eq!(state["config"]["output"], "published");
-        assert_eq!(state["config"]["agent"], "claude");
-        assert_eq!(state["config"]["model"], "test-model");
-        assert!(root.join("guide/index.md").is_file());
-        assert!(state.get("tasks").is_none());
-        assert!(!fs::read_to_string(root.join("guide/index.md")).unwrap().contains("ai:task"));
-    }
-
-    #[test]
-    fn test_init_template_without_clear_preserves_existing_files() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("index.md"), "Handwritten guide").unwrap();
-        fs::write(root.join("README.md"), "Project readme").unwrap();
-
-        let err = run(root, "init-template", &[("--template", "manual")]).unwrap_err();
-
-        assert_eq!(err, "EXISTING_DOCS_CONFIRM_REQUIRED");
-        assert_eq!(
-            fs::read_to_string(docs.join("index.md")).unwrap(),
-            "Handwritten guide"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("README.md")).unwrap(),
-            "Project readme"
-        );
-        assert!(!root.join("manual_setting.json").exists());
-    }
-
-    #[test]
-    fn test_init_template_rejects_overlapping_or_escaping_paths() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        for (docs, output) in [
-            ("manual", "manual"),
-            ("manual/docs", "manual"),
-            ("docs", "docs/site"),
-        ] {
-            let err = template::init_template(
-                root,
-                "manual",
-                false,
-                Some(docs),
-                Some(output),
-                None,
-                None,
-            )
-            .unwrap_err();
-            assert!(err.contains("directories must be separate"));
-        }
-        let err = template::init_template(
-            root,
-            "manual",
-            false,
-            Some("missing/../../outside"),
-            None,
-            None,
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("stay inside the project"));
-        assert!(!root.join("manual_setting.json").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_init_template_rejects_linked_docs_directory() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let real_docs = root.join("real_docs");
-        fs::create_dir_all(&real_docs).unwrap();
-        fs::write(real_docs.join("index.md"), "Original guide").unwrap();
-        symlink(&real_docs, root.join("linked_docs")).unwrap();
-
-        let err =
-            template::init_template(root, "manual", true, Some("linked_docs"), None, None, None)
-                .unwrap_err();
-
-        assert!(err.contains("symbolic link"));
-        assert_eq!(
-            fs::read_to_string(real_docs.join("index.md")).unwrap(),
-            "Original guide"
-        );
-    }
-
-    #[test]
-    fn test_init_template_api_and_clear() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        // 1回目: manual テンプレート
-        template::init_template(root, "manual", false, None, None, None, None).unwrap();
-        assert!(root.join("docs").join("quickstart.md").is_file());
-
-        // 2回目: clear=false では上書き拒否（確認必要）
-        let err = template::init_template(root, "api", false, None, None, None, None).unwrap_err();
-        assert_eq!(err, "EXISTING_DOCS_CONFIRM_REQUIRED");
-
-        // 3回目: clear=true で再生成
-        template::init_template(root, "api", true, None, None, None, None).unwrap();
-        let docs = root.join("docs");
-        assert!(docs.join("index.md").is_file());
-        assert!(docs.join("architecture.md").is_file());
-        assert!(docs.join("api.md").is_file());
-        // quickstart.md はクリアされていること
-        assert!(!docs.join("quickstart.md").is_file());
-
-        let state = get_state(root).unwrap();
-        assert!(state.get("tasks").is_none());
-        assert!(!fs::read_to_string(docs.join("architecture.md")).unwrap().contains("ai:task"));
-
-        // バックアップが存在すること
-        let backup_dir = root.join("manual").join(".backup");
-        assert!(backup_dir.is_dir());
-    }
-
-    #[test]
-    fn test_init_template_clear_backs_up_nested_docs_and_keeps_assets() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(docs.join("chapters")).unwrap();
-        fs::create_dir_all(docs.join("assets")).unwrap();
-        fs::write(docs.join("index.md"), "Original index").unwrap();
-        fs::write(docs.join("chapters/usage.md"), "Original usage").unwrap();
-        fs::write(docs.join("assets/figure.png"), b"image bytes").unwrap();
-        fs::write(root.join("README.md"), "Project readme").unwrap();
-        fs::create_dir_all(root.join("manual")).unwrap();
-        fs::write(root.join("manual/brief.md"), "Custom brief").unwrap();
-        fs::create_dir_all(root.join("manual/ai/answers")).unwrap();
-        fs::write(root.join("manual/ai/answers/custom.md"), "Saved answer").unwrap();
-        fs::write(root.join("manual/stale.html"), "Old site page").unwrap();
-
-        run(
-            root,
-            "init-template",
-            &[("--template", "api"), ("--clear", "true")],
-        )
-        .unwrap();
-
-        let backup_root = root.join("manual/.backup");
-        let backups: Vec<_> = fs::read_dir(backup_root)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(
-            fs::read_to_string(backups[0].join("index.md")).unwrap(),
-            "Original index"
-        );
-        assert_eq!(
-            fs::read_to_string(backups[0].join("chapters/usage.md")).unwrap(),
-            "Original usage"
-        );
-        assert!(!docs.join("chapters/usage.md").exists());
-        assert!(docs.join("api.md").is_file());
-        assert_eq!(
-            fs::read(docs.join("assets/figure.png")).unwrap(),
-            b"image bytes"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("README.md")).unwrap(),
-            "Project readme"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("manual/brief.md")).unwrap(),
-            "Custom brief"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("manual/ai/answers/custom.md")).unwrap(),
-            "Saved answer"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("manual/stale.html")).unwrap(),
-            "Old site page"
-        );
-    }
-
-    #[test]
-    fn test_init_template_clear_keeps_docs_when_backup_fails() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("index.md"), "Original content").unwrap();
-        fs::write(root.join("blocked_output"), "This is a file").unwrap();
-
-        let err =
-            template::init_template(root, "api", true, None, Some("blocked_output"), None, None)
-                .unwrap_err();
-
-        assert!(err.contains("Failed to create backup directory"));
-        assert_eq!(
-            fs::read_to_string(docs.join("index.md")).unwrap(),
-            "Original content"
-        );
-        assert!(!root.join("manual_setting.json").exists());
-    }
-
-    #[test]
-    fn test_init_template_clear_keeps_docs_for_invalid_agent() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("index.md"), "Original content").unwrap();
-
-        let err = template::init_template(root, "api", true, None, None, Some("unsupported"), None)
-            .unwrap_err();
-
-        assert!(err.contains("Unsupported AI agent"));
-        assert_eq!(
-            fs::read_to_string(docs.join("index.md")).unwrap(),
-            "Original content"
-        );
-        assert!(!root.join("manual_setting.json").exists());
-    }
-
-    #[test]
-    fn test_ai_draft_failure_keeps_existing_docs_and_settings() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("index.md"), "Original guide").unwrap();
-        fs::write(root.join("manual_setting.json"), "Existing settings").unwrap();
-
-        let err = template::init_template_with_response(
-            root,
-            "manual",
-            true,
-            Ok(serde_json::json!({"pages": [{"path": "../outside.md", "content": "Invalid"}]})),
-        )
-        .unwrap_err();
-
-        assert!(err.contains("must include index.md"));
-        assert_eq!(
-            fs::read_to_string(docs.join("index.md")).unwrap(),
-            "Original guide"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("manual_setting.json")).unwrap(),
-            "Existing settings"
-        );
-        assert!(!root.join("outside.md").exists());
-    }
-
-    #[test]
-    fn test_ai_cli_failure_keeps_existing_docs() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("index.md"), "Original guide").unwrap();
-
-        let err = template::init_template_with_response(
-            root,
-            "manual",
-            true,
-            Err("AI CLI failed".to_string()),
-        )
-        .unwrap_err();
-
-        assert_eq!(err, "AI CLI failed");
-        assert_eq!(
-            fs::read_to_string(docs.join("index.md")).unwrap(),
-            "Original guide"
-        );
-        assert!(!root.join("manual_setting.json").exists());
-    }
-
-    #[test]
-    fn test_ai_draft_response_replaces_docs_after_validation() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("index.md"), "Original guide").unwrap();
-
-        template::init_template_with_response(
-            root,
-            "manual",
-            true,
-            Ok(serde_json::json!({"pages": [
-                {"path": "index.md", "content": "# New guide\n\n<!-- ai:task id=overview-screenshot kind=screenshot\nトップページの概要画面を撮影\n-->"},
-                {"path": "chapters/start.md", "content": "# Getting started"}
-            ]})),
-        )
-        .unwrap();
-
-        let index=fs::read_to_string(docs.join("index.md")).unwrap();
-        assert!(index.contains("# New guide"));
-        assert!(!index.contains("ai:task"));
-        assert_eq!(
-            fs::read_to_string(docs.join("chapters/start.md")).unwrap(),
-            "# Getting started\n"
-        );
-        assert!(root.join("manual/.backup").is_dir());
-    }
-
-    #[test]
-    fn test_ai_manual_draft_accepts_plain_manuscript() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("index.md"), "Original guide").unwrap();
-
-        template::init_template_with_response(
-            root,
-            "manual",
-            true,
-            Ok(serde_json::json!({"pages": [
-                {"path": "index.md", "content": "# New guide"},
-                {"path": "quickstart.md", "content": "# Quickstart"}
-            ]})),
-        )
-        .unwrap();
-
-        assert_eq!(
-            fs::read_to_string(docs.join("index.md")).unwrap(),
-            "# New guide\n"
-        );
-        assert!(root.join("manual_setting.json").exists());
-        assert!(root.join("manual/.backup").is_dir());
-    }
-
-    #[test]
     fn test_build_without_mkdocs_keeps_existing_output() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
@@ -1777,39 +1303,6 @@ mod tests {
             fs::read_to_string(output.join("notes.txt")).unwrap(),
             "User note"
         );
-    }
-
-    #[test]
-    fn test_init_template_custom_dirs() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        // docs="my_docs", output="dist_site", agent="claude", model="claude-3-7-sonnet"
-        template::init_template(
-            root,
-            "manual",
-            false,
-            Some("my_docs"),
-            Some("dist_site"),
-            Some("claude"),
-            Some("claude-3-7-sonnet"),
-        )
-        .unwrap();
-
-        let setting = root.join("manual_setting.json");
-        assert!(setting.is_file());
-        let cfg = config::read_config(root);
-        assert_eq!(cfg.docs, "my_docs");
-        assert_eq!(cfg.output, "dist_site");
-        assert_eq!(cfg.agent, "claude");
-        assert_eq!(cfg.model, "claude-3-7-sonnet");
-        assert!(cfg.targets.contains(&"my_docs".to_string()));
-
-        let custom_docs = root.join("my_docs");
-        assert!(custom_docs.join("index.md").is_file());
-        assert!(custom_docs.join("quickstart.md").is_file());
-
-        assert!(root.join("manual").join("brief.md").is_file());
     }
 
     #[test]
@@ -2078,19 +1571,11 @@ mod tests {
         )
         .unwrap();
 
-        let pkg = root.join("sample_app");
-        fs::create_dir_all(&pkg).unwrap();
-        fs::write(pkg.join("__init__.py"), "").unwrap();
-        fs::write(
-            pkg.join("service.py"),
-            "class AppService:\n    def run(self):\n        pass\n",
-        )
-        .unwrap();
-
         let ctx = context::build_application_context(root);
         assert_eq!(ctx.name, "sample_app");
         assert!(ctx.readme_summary.contains("Sample App"));
-        assert!(ctx.key_modules.iter().any(|m| m.contains("service")));
+        assert_eq!(ctx.modules_count, 0);
+        assert!(ctx.key_modules.is_empty());
         assert!(ctx.prompt_summary.contains("sample_app"));
     }
 
@@ -2108,240 +1593,6 @@ mod tests {
         let state: serde_json::Value = serde_json::from_str(&run(root.path(), "state", &[]).unwrap()).unwrap();
         assert!(state.get("ui_map").is_none());
         assert_eq!(fs::read_to_string(legacy).unwrap(), "legacy user data");
-    }
-
-    #[test]
-    fn test_dependency_graph_building() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let docs = root.join("docs");
-        fs::create_dir_all(&docs).unwrap();
-
-        let pkg = root.join("myapp");
-        fs::create_dir_all(&pkg).unwrap();
-        fs::write(
-            pkg.join("engine.py"),
-            "class Engine:\n    def start(self):\n        pass\n",
-        )
-        .unwrap();
-
-        fs::write(
-            root.join("index.html"),
-            r#"<button id="btn-engine">Start Engine</button>"#,
-        )
-        .unwrap();
-
-        let page = docs.join("guide.md");
-        fs::write(
-            &page,
-            "# User Guide\n\nRefer to `myapp.engine` and click #btn-engine.\n\n<!-- ai:task id=shot-engine kind=screenshot\n#btn-engine の操作画面\n-->\n",
-        )
-        .unwrap();
-
-        let graph = deps::build_manual_dependency_graph(root, &docs).unwrap();
-        assert!(graph.pages.contains_key("guide.md"));
-
-        let page_dep = graph.pages.get("guide.md").unwrap();
-        assert_eq!(page_dep.title, "User Guide");
-        assert!(page_dep.symbols.contains(&"myapp.engine".to_string()));
-        assert!(page_dep
-            .ui_elements
-            .iter()
-            .any(|u| u.contains("btn-engine")));
-        assert!(page_dep.tasks.contains(&"shot-engine".to_string()));
-
-        assert!(graph.symbol_to_pages.contains_key("myapp.engine"));
-        assert!(graph.task_dependencies.contains_key("shot-engine"));
-    }
-
-    #[test]
-    fn test_impact_rebuilds_graph_after_docs_change() {
-        use std::process::Command;
-
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        fs::create_dir_all(root.join("docs")).unwrap();
-        fs::write(root.join("app.py"), "def run():\n    return 1\n").unwrap();
-        fs::write(root.join("docs/guide.md"), "# Guide\n\nNo code links.\n").unwrap();
-        fs::write(
-            root.join("index.html"),
-            "<button id=\"run-button\">Run</button>",
-        )
-        .unwrap();
-
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(root)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        git(&["init", "-q"]);
-        git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "initial",
-        ]);
-
-        let stale = deps::build_manual_dependency_graph(root, &root.join("docs")).unwrap();
-        assert!(!stale.symbol_to_pages.contains_key("app"));
-        fs::write(root.join("docs/guide.md"), "# Guide\n\nCall `app.run`.\n").unwrap();
-        fs::write(root.join("app.py"), "def run():\n    return 2\n").unwrap();
-        fs::create_dir_all(root.join("manual")).unwrap();
-        fs::write(
-            root.join("manual/index.html"),
-            "<button id=\"run-button\">Run</button>",
-        )
-        .unwrap();
-
-        let impact = deps::analyze_git_impact(root, Some("HEAD")).unwrap();
-        assert_eq!(impact.total_impacted_pages, 1);
-        assert_eq!(impact.impacted_pages[0].path, "guide.md");
-        assert!(impact.affected_symbols.contains(&"app".to_string()));
-        assert!(impact.affected_ui_elements.is_empty());
-    }
-
-    #[test]
-    fn test_explicit_file_dependency_impacts_rust_task() {
-        use std::process::Command;
-
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        fs::create_dir_all(root.join("docs")).unwrap();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("src/settings.rs"), "pub fn open() {}\n").unwrap();
-        fs::write(
-            root.join("docs/guide.md"),
-            "# Guide\n\n<!-- ai:task id=settings-shot kind=screenshot\n設定画面を撮影する。\n-->\n\n<!-- ai:depends task=settings-shot file=src/settings.rs ui=#settings -->\n\n```md\n<!-- ai:depends file=src/example.rs -->\n```\n",
-        )
-        .unwrap();
-
-        let graph = deps::build_manual_dependency_graph(root, &root.join("docs")).unwrap();
-        let page = &graph.pages["guide.md"];
-        assert_eq!(page.files, vec!["src/settings.rs"]);
-        assert_eq!(
-            graph.task_dependencies["settings-shot"].files,
-            vec!["src/settings.rs"]
-        );
-        assert!(page.evidence.iter().any(|e| {
-            e.reference == "file:src/settings.rs"
-                && e.origin == "ai:depends"
-                && e.task_id.as_deref() == Some("settings-shot")
-        }));
-        assert!(!graph.file_to_pages.contains_key("src/example.rs"));
-
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(root)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        git(&["init", "-q"]);
-        git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "initial",
-        ]);
-        fs::write(
-            root.join("src/settings.rs"),
-            "pub fn open() { println!(\"open\"); }\n",
-        )
-        .unwrap();
-
-        let impact = deps::analyze_git_impact(root, Some("HEAD")).unwrap();
-        assert_eq!(impact.total_impacted_pages, 1);
-        assert_eq!(
-            impact.impacted_pages[0].impacted_tasks,
-            vec!["settings-shot"]
-        );
-        assert!(impact.impacted_pages[0]
-            .reasons
-            .iter()
-            .any(|r| r.contains("src/settings.rs")));
-        assert!(run(root,"impact-plan", &[("--ref","HEAD")]).unwrap_err().contains("廃止"));
-        assert!(deps::analyze_git_impact(root, Some("no-such-ref"))
-            .unwrap_err()
-            .contains("Failed to compare Git ref"));
-    }
-
-    #[test]
-    fn test_explicit_dependency_rejects_invalid_file_path() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        fs::create_dir_all(root.join("docs")).unwrap();
-        fs::write(
-            root.join("docs/guide.md"),
-            "# Guide\n\n<!-- ai:depends file=../outside.rs -->\n",
-        )
-        .unwrap();
-        let error = deps::build_manual_dependency_graph(root, &root.join("docs")).unwrap_err();
-        assert!(error.contains("Invalid ai:depends file"));
-    }
-
-    #[test]
-    fn test_impact_plan_limits_generation_and_preserves_manual_review() {
-        let impact = deps::ImpactReport {
-            impacted_pages: vec![
-                deps::ImpactedPage {
-                    path: "guide.md".into(),
-                    reasons: vec!["changed".into()],
-                    impacted_tasks: vec![
-                        "write-guide".into(),
-                        "capture-guide".into(),
-                        "locked-guide".into(),
-                    ],
-                    requires_rebuild: true,
-                },
-                deps::ImpactedPage {
-                    path: "overview.md".into(),
-                    reasons: vec!["changed".into()],
-                    impacted_tasks: vec![],
-                    requires_rebuild: true,
-                },
-            ],
-            ..Default::default()
-        };
-        let make_task = |id: &str, kind: &str, status: &str| task::Task {
-            id: id.into(),
-            name: String::new(),
-            kind: kind.into(),
-            page: "guide.md".into(),
-            prompt: String::new(),
-            source_sha256: String::new(),
-            status: status.into(),
-        };
-        let tasks = vec![
-            make_task("write-guide", "text", "current"),
-            make_task("capture-guide", "screenshot", "current"),
-            make_task("locked-guide", "text", "approved"),
-            make_task("unrelated", "text", "current"),
-        ];
-        let plan = plan_impacted_tasks(impact, &tasks);
-        assert_eq!(plan.generate_tasks, vec!["write-guide"]);
-        assert_eq!(plan.manual_tasks, vec!["capture-guide"]);
-        assert_eq!(plan.approved_tasks, vec!["locked-guide"]);
-        assert_eq!(plan.page_only, vec!["overview.md"]);
     }
 
     #[test]
@@ -2702,5 +1953,62 @@ mod tests {
             "options": { "id": snap_id }
         }))
         .unwrap();
+    }
+
+    #[test]
+    fn ai_audience_survives_editor_roundtrip_and_is_stripped_in_html_build() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/index.md"), "# Index\n").unwrap();
+        fs::write(root.join("docs/guide.md"), "# Guide\n\nInitial body.\n").unwrap();
+
+        project_dashboard::set_page_audience(root, "docs/guide.md", &["user".into()]).unwrap();
+        let doc = editor::read(root, "docs/guide.md").unwrap();
+        assert!(
+            doc.content.contains("<!-- ai:audience user -->"),
+            "editor::read must preserve ai:audience: {}",
+            doc.content
+        );
+
+        let cleaned = legacy_ai::plain_markdown(
+            "<!-- ai:audience user -->\n# Guide\n<!-- ai:task id=old kind=text\nhi\n-->\n",
+            None,
+        );
+        assert!(cleaned.contains("<!-- ai:audience user -->"));
+        assert!(!cleaned.contains("ai:task"));
+
+        let updated = editor::save(
+            root,
+            "docs/guide.md",
+            &format!("{}\nUpdated paragraph.\n", doc.content.trim_end()),
+            Some(&doc.revision),
+        )
+        .unwrap();
+        assert!(updated.content.contains("<!-- ai:audience user -->"));
+
+        let dash = project_dashboard::overview(root).unwrap();
+        let guide = dash["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["page"] == "docs/guide.md")
+            .unwrap();
+        assert_eq!(guide["audiences"], serde_json::json!(["user"]));
+
+        audience::build_with_engine(
+            root,
+            &root.join("docs"),
+            &root.join(".munin/generated"),
+            &root.join("site-user"),
+            false,
+            "user",
+            builder::SiteEngine::SingleHtml,
+        )
+        .unwrap();
+        let html = fs::read_to_string(root.join("site-user/index.html")).unwrap();
+        assert!(html.contains("Updated paragraph."));
+        assert!(!html.contains("ai:audience"), "built HTML must strip ai:audience");
+        assert!(!html.contains("<!-- ai:"), "built HTML must strip ai comments");
     }
 }

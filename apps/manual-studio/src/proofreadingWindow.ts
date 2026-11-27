@@ -9,14 +9,14 @@ export interface ProofreadingWindowData {
 }
 
 type ComparisonMessage={type:'ready'}|{type:'init';data:ProofreadingWindowData}|{type:'theme';theme:ThemeId}|{type:'result';content:string|null};
-export function createProofreadingChannel(session:string){
-  return createWindowChannel<ComparisonMessage>(`proofreading-${session}`);
+export function createProofreadingChannel(session:string,targetLabel?:string){
+  return createWindowChannel<ComparisonMessage>(`proofreading-${session}`,targetLabel);
 }
 
 /** Exchange draft data in memory; manuscript contents never enter the URL or storage. */
 export async function openProofreadingWindow(data:ProofreadingWindowData,signal:AbortSignal):Promise<string|null>{
   const session=crypto.randomUUID();
-  const channel=await createProofreadingChannel(session);
+  const channel=await createProofreadingChannel(session,`proofreading-${session}`);
   const url=`proofreading.html?session=${encodeURIComponent(session)}`;
   let close:()=>void=()=>{},poll:ReturnType<typeof setInterval>|undefined;
   let cleanup=()=>{};

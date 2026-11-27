@@ -31,10 +31,9 @@
       <div id="page-list" class="page-list file-tree" role="tree" aria-label="選択したフォルダーのファイル"><p class="muted">フォルダーを開くとファイルが表示されます。</p></div>
     </aside>
     <section id="panel-editor" class="panel panel-editor-standalone">
-      <div class="document-heading"><h1 id="editor-title">Markdownを編集する</h1><div class="document-tabs-wrap"><button type="button" id="document-tabs-scroll-left" class="document-tabs-scroll" aria-label="左のタブへスクロール" hidden>‹</button><div id="document-tabs" class="document-tabs" role="tablist" aria-label="開いている原稿" hidden></div><button type="button" id="document-tabs-scroll-right" class="document-tabs-scroll" aria-label="右のタブへスクロール" hidden>›</button></div><div class="editor-view-controls" role="toolbar" aria-label="原稿の表示と操作"><button type="button" id="editor-find-open" data-ui-icon="search" aria-label="この原稿内を検索" title="この原稿内を検索 (Ctrl/Cmd+F)"></button><button type="button" id="document-image-retry" data-ui-icon="refresh" hidden>画像の編集保存を再試行</button><span id="ai-workflow-status" class="ai-workflow-status" role="status" aria-live="polite" hidden></span></div><div class="editor-mode-controls"></div><div class="editor-display-group" role="group" aria-label="編集画面の表示"><button type="button" data-editor-view="edit" data-ui-icon="file" aria-label="編集のみ" title="編集のみ"></button><button type="button" data-editor-view="split" data-ui-icon="split" aria-label="編集＋プレビュー" title="編集＋プレビュー"></button><button type="button" data-editor-view="preview" data-ui-icon="eye" aria-label="プレビューのみ" title="プレビューのみ"></button></div></div>
+      <div class="document-heading"><h1 id="editor-title">Markdownを編集する</h1><div class="document-tabs-wrap"><button type="button" id="document-tabs-scroll-left" class="document-tabs-scroll" aria-label="左のタブへスクロール" hidden>‹</button><div id="document-tabs" class="document-tabs" role="tablist" aria-label="開いている原稿" hidden></div><button type="button" id="document-tabs-scroll-right" class="document-tabs-scroll" aria-label="右のタブへスクロール" hidden>›</button></div><div class="editor-view-controls" role="toolbar" aria-label="原稿の表示と操作"><button type="button" id="editor-find-open" data-ui-icon="search" aria-label="この原稿内を検索" title="この原稿内を検索 (Ctrl/Cmd+F)"></button></div><div class="editor-mode-controls"></div><div class="editor-display-group" role="group" aria-label="編集画面の表示"><button type="button" data-editor-view="edit" data-ui-icon="file" aria-label="編集のみ" title="編集のみ"></button><button type="button" data-editor-view="split" data-ui-icon="split" aria-label="編集＋プレビュー" title="編集＋プレビュー"></button><button type="button" data-editor-view="preview" data-ui-icon="eye" aria-label="プレビューのみ" title="プレビューのみ"></button></div></div>
       <section id="editor-empty-state" class="editor-empty-state"><h2 id="editor-empty-title">フォルダーを開いて始める</h2><p id="editor-empty-description">原稿と画像を保存しているフォルダーを選択してください。</p><div class="actions"><button type="button" id="empty-open-folder" class="primary">フォルダーを開く</button><button type="button" id="empty-select-page" hidden>原稿を選択</button><button type="button" id="empty-create-page" hidden>原稿を作成</button></div><div id="empty-recent-workspaces" class="empty-recent-workspaces" hidden></div></section>
       <section id="image-tab-view" class="image-tab-view" hidden><div class="actions"><button type="button" id="image-tab-zoom" data-ui-icon="zoom">実寸表示</button><span id="image-tab-size" class="muted"></span></div><div class="image-tab-canvas"><img id="image-tab-preview" alt="画像" /></div></section>
-      <details id="execution-result" class="execution-result" hidden></details>
       <div class="editor-tools">
         <div class="formatting-toolbar" role="toolbar" aria-label="Markdown書式">
           <span>書式</span>
@@ -126,17 +125,9 @@
       <div class="actions dialog-actions"><button type="button" data-close-dialog="terminal-directory-dialog">キャンセル</button><button type="submit" class="primary">設定する</button></div>
     </form>
   </dialog>
-  <dialog id="panel-appearance" class="panel-dialog">
-    <div class="panel-header">
-      <div><h1>外観設定</h1></div>
-      <div class="actions">
-        <button type="button" class="dialog-close" data-close-dialog="panel-appearance">閉じる</button>
-      </div>
-    </div>
+  <dialog id="panel-settings" class="panel-dialog"><div class="panel-header"><h1>設定</h1><button type="button" data-close-dialog="panel-settings">閉じる</button></div>
     <details class="card" id="toolbar-customization" open><summary>エディタのツールバー</summary><div id="toolbar-customization-list" class="toolbar-customization-list"></div><button type="button" id="reset-toolbar-customization">標準に戻す</button></details>
     <div class="card display-settings"><h2>表示設定</h2><label for="editor-font-size">編集画面の文字サイズ（px）<input id="editor-font-size" type="number" min="12" max="28" step="1" value="14" /></label><label for="preview-font-size">プレビューの文字サイズ（px）<input id="preview-font-size" type="number" min="12" max="32" step="1" value="16" /></label><label for="terminal-font-size">AIターミナルの文字サイズ（px）<input id="terminal-font-size" type="number" min="11" max="24" step="1" value="13" /></label><label for="terminal-font-family">AIターミナルのフォント<select id="terminal-font-family"><option value="jetbrains">JetBrains Mono（推奨・美しい等幅コードフォント）</option><option value="noto">Noto Sans Mono（標準等幅）</option><option value="system">システム等幅フォント</option></select></label><label for="ui-theme">カラーテーマ<select id="ui-theme"><optgroup label="白ベース"><option value="forest">フォレスト</option><option value="blue">ブルー</option><option value="warm">ウォーム</option></optgroup><optgroup label="黒ベース"><option value="charcoal">チャコール</option><option value="midnight">ミッドナイト</option><option value="dark-forest">ダークフォレスト</option></optgroup></select></label></div>
-  </dialog>
-  <dialog id="panel-settings" class="panel-dialog"><div class="panel-header"><h1>設定</h1><button type="button" data-close-dialog="panel-settings">閉じる</button></div>
     <div class="card" id="project-general-settings">
       <h2>プロジェクト構成・対象アプリ</h2>
       <p class="muted">現在のプロジェクトの保存先フォルダー、対象アプリ、撮影・処理の計測履歴を管理します。</p>
@@ -209,15 +200,6 @@
       <div id="site-build-recovery" class="actions site-build-recovery" hidden></div>
     </div>
   </section>
-  <section id="operation-progress" class="operation-progress" role="dialog" aria-modal="false" aria-labelledby="progress-label" hidden>
-    <div class="progress-heading"><div><small>AI 実行ログ</small><strong id="progress-label">AI実行ログ</strong></div><div class="progress-heading-actions"><span id="progress-elapsed">00:00</span><button type="button" id="progress-cancel" data-ui-icon="close" class="progress-control" hidden>生成を中断</button><button type="button" id="progress-dismiss" data-ui-icon="close" class="progress-control" aria-label="実行ログを閉じる">閉じる</button></div></div>
-    <div id="progress-track" class="progress-track" role="progressbar" aria-label="AI生成中" aria-valuetext="実行中" hidden><span></span></div>
-    <p id="progress-note" role="status">現在はAI処理を実行していません。</p>
-    <div id="ai-error-advice" class="ai-error-advice" role="alert" hidden></div>
-    <pre id="progress-log" role="log" aria-live="polite" aria-label="AIの実行ログ"></pre>
-    <small>AIへの送信指示・応答・ツールの実行結果を表示します。</small>
-  </section>
-  <div class="progress-compact"><button type="button" id="progress-open" class="progress-control progress-open" hidden>AI実行ログを表示</button><button type="button" id="progress-compact-cancel" class="progress-control" data-ui-icon="close" hidden>生成を中断</button></div>
   <div id="studio-toast-stack" class="studio-toast-stack" aria-live="polite"></div>
   <footer><button type="button" id="cancel-image-paste" class="progress-control" hidden>画像の挿入をキャンセル</button><span id="status-busy-dot" class="status-busy-dot" aria-hidden="true"></span><button type="button" id="status" class="status-button" role="status" aria-live="polite" title="クリックしてお知らせ履歴を表示">プロジェクトのフォルダーを開いてください。</button><div class="document-save-status" hidden><span id="save-state" role="status" aria-live="polite">原稿を選択してください</span><button type="button" id="save-retry" hidden>再試行</button><button type="button" id="save-conflict" hidden>変更を確認</button></div><div class="footer-right"><span id="editor-word-count" class="footer-meta" aria-label="文字数" hidden></span><span id="editor-mode-badge" class="footer-meta" aria-label="編集モード" hidden></span><span id="cursor-position" class="footer-cursor" aria-label="カーソル位置">1:1</span></div></footer>
   <dialog id="workspace-dialog"><form id="project-form"><h2>フォルダーを開く</h2><label for="project-root">フォルダーのパス</label><div class="folder-picker"><input type="text" role="textbox" id="project-root" aria-label="フォルダーのパス" placeholder="フォルダーを選ぶ、またはパスを入力" required /><button type="button" id="browse-project" data-ui-icon="folder">フォルダーを選ぶ</button></div><p id="workspace-dialog-error" class="dialog-error" role="alert" hidden></p><div class="actions"><button type="button" id="cancel-open-workspace">キャンセル</button><button type="submit" class="primary">開く</button></div></form></dialog>

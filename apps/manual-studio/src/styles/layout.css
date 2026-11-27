@@ -409,10 +409,6 @@ dialog.panel-dialog .actions {
   gap: 8px;
 }
 
-#panel-appearance.panel-dialog {
-  width: min(580px, 92vw);
-}
-
 /* Milkdown top-bar compactness and dropdown z-index */
 #milkdown-editor .milkdown-top-bar {
   padding: 3px 6px;
@@ -517,11 +513,10 @@ dialog.panel-dialog .actions {
   position: relative;
 }
 
-.terminal-container .xterm {
+#panel-terminal .terminal-container .xterm {
   height: 100%;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
 
-.generation-input-dialog,.generation-history-dialog{width:min(900px,90vw);max-height:85vh;overflow:auto}.generation-input-dialog pre,.generation-history-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto;font:12px/1.6 ui-monospace,monospace}.generation-task-choice{display:flex;flex-direction:row;align-items:flex-start;font-weight:400;padding:10px;border-bottom:1px solid var(--border-color)}.generation-task-choice span{white-space:pre-wrap;overflow-wrap:anywhere}.generation-task-choice input{margin-top:4px}.ai-error-advice{padding:12px;border-left:3px solid var(--danger);background:var(--accent-soft)}.generation-history-row{padding:12px;border-bottom:1px solid var(--border-color)}

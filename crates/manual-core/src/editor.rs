@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use super::config::{project_path, read_config};
+use super::config::{normalize_rel_path, project_path, read_config};
 use super::task::collect_target_markdown_files;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,16 +40,35 @@ pub fn document_path(root: &Path, page: &str) -> Result<PathBuf, String> {
         return Err("Markdownページの相対パスを指定してください。".into());
     }
     let config = read_config(root);
-    let clean_page = page.trim().replace('\\', "/");
-    let clean_docs = config
-        .docs
-        .trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_string();
-    // Match known target pages first so `index.md` resolves to `docs/index.md`
-    // rather than an unrelated `<root>/index.md`.
+    let clean_page = normalize_rel_path(page);
+    let clean_docs = normalize_rel_path(&config.docs);
+    let has_docs_prefix = !clean_docs.is_empty()
+        && clean_docs != "."
+        && (clean_page == clean_docs || clean_page.starts_with(&format!("{clean_docs}/")));
+
+    // Try direct O(1) resolution first (checking `docs/<page>` before `<root>/<page>`
+    // so `index.md` still resolves to `docs/index.md` without walking the workspace).
+    let docs_page = if has_docs_prefix || clean_docs.is_empty() || clean_docs == "." {
+        clean_page.clone()
+    } else {
+        format!("{clean_docs}/{clean_page}")
+    };
+    if let Ok(docs_dir) = project_path(root, &config.docs) {
+        if let Ok(candidate) = project_path(root, &docs_page) {
+            if candidate.starts_with(&docs_dir) && candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let direct_path = project_path(root, &clean_page)?;
+    if !has_docs_prefix {
+        let abs_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if direct_path.starts_with(&abs_root) && direct_path.is_file() {
+            return Ok(direct_path);
+        }
+    }
+
+    // Fallback: match known target pages when short names live inside extra target folders.
     if let Some((_, path)) = collect_target_markdown_files(root, &config)
         .into_iter()
         .find(|(name, _)| name == &clean_page)
@@ -57,18 +76,11 @@ pub fn document_path(root: &Path, page: &str) -> Result<PathBuf, String> {
         let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
         return project_path(root, &relative.to_string_lossy());
     }
-    let direct_path = project_path(root, &clean_page)?;
-    if direct_path.is_file() {
-        return Ok(direct_path);
-    }
-    if !clean_docs.is_empty()
-        && clean_docs != "."
-        && clean_page.starts_with(&format!("{clean_docs}/"))
-    {
+    if has_docs_prefix {
         return Ok(direct_path);
     }
     if config.targets.iter().any(|target| {
-        target == &clean_page
+        normalize_rel_path(target) == clean_page
             && Path::new(target)
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -448,5 +460,28 @@ mod tests {
 
         // Reject escaping paths
         assert!(save_asset(root.path(), "../escape.png", tiny_png).is_err());
+    }
+
+    #[test]
+    fn document_path_resolves_docs_root_and_normalized_paths() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("docs/sub")).unwrap();
+        fs::write(root.path().join("index.md"), "# Root").unwrap();
+        fs::write(root.path().join("README.md"), "# Readme").unwrap();
+        fs::write(root.path().join("docs/index.md"), "# Docs").unwrap();
+        fs::write(root.path().join("docs/sub/page.md"), "# Sub").unwrap();
+
+        assert_eq!(
+            document_path(root.path(), "index.md").unwrap(),
+            project_path(root.path(), "docs/index.md").unwrap()
+        );
+        assert_eq!(
+            document_path(root.path(), "README.md").unwrap(),
+            project_path(root.path(), "README.md").unwrap()
+        );
+        assert_eq!(
+            document_path(root.path(), "./docs\\sub\\page.md").unwrap(),
+            project_path(root.path(), "docs/sub/page.md").unwrap()
+        );
     }
 }

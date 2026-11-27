@@ -1,7 +1,7 @@
 //! Generate procedural Markdown drafts from MarkIts operation recordings, scripts, UIMaps, and annotations.
 use crate::{
     capture_resources,
-    config::{project_path, read_config},
+    config::{normalize_rel_path, project_path, read_config},
     glossary,
 };
 use serde_json::{json, Value};
@@ -9,23 +9,33 @@ use std::{fs, path::Path};
 
 fn relative_asset_from_page(root: &Path, image_rel: &str, page: Option<&str>) -> String {
     let config = read_config(root);
+    let clean_docs = normalize_rel_path(&config.docs);
     let page_rel = match page {
         Some(p) if !p.trim().is_empty() => {
-            let clean = p.trim().replace('\\', "/");
-            if clean.starts_with(&format!("{}/", config.docs.trim_end_matches('/')))
-                || config.docs == "."
+            let clean = normalize_rel_path(p);
+            if clean_docs.is_empty()
+                || clean_docs == "."
+                || clean == clean_docs
+                || clean.starts_with(&format!("{clean_docs}/"))
             {
                 clean
             } else {
-                format!("{}/{}", config.docs.trim_end_matches('/'), clean)
+                format!("{clean_docs}/{clean}")
             }
         }
-        _ => return image_rel.replace('\\', "/"),
+        _ => {
+            if clean_docs.is_empty() || clean_docs == "." {
+                "index.md".to_string()
+            } else {
+                format!("{clean_docs}/index.md")
+            }
+        }
     };
+    let clean_img = normalize_rel_path(image_rel);
     let page_dir = Path::new(&page_rel)
         .parent()
         .unwrap_or_else(|| Path::new(""));
-    let img_path = Path::new(image_rel);
+    let img_path = Path::new(&clean_img);
     let page_parts: Vec<_> = page_dir.components().collect();
     let img_parts: Vec<_> = img_path.components().collect();
     let mut common = 0usize;
@@ -40,7 +50,7 @@ fn relative_asset_from_page(root: &Path, image_rel: &str, page: Option<&str>) ->
         rel_parts.push(comp.as_os_str().to_string_lossy().into_owned());
     }
     if rel_parts.is_empty() {
-        image_rel.replace('\\', "/")
+        clean_img
     } else {
         rel_parts.join("/")
     }
@@ -468,5 +478,17 @@ mod tests {
         assert!(md.contains("「**設定**」ボタンをクリックします。"));
         assert!(md.contains("`サンプル` と入力します。"));
         assert!(md.contains("「**保存**」ボタンをクリックします。"));
+
+        let without_page = generate(
+            root.path(),
+            Some("docs/assets/rec.png"),
+            None,
+            None,
+            Some("設定の保存手順"),
+            false,
+        )
+        .unwrap();
+        let md_no_page = without_page["markdown"].as_str().unwrap();
+        assert!(md_no_page.contains("![設定の保存手順](<assets/rec.png>)"), "{md_no_page}");
     }
 }

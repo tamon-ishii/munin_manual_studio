@@ -27,17 +27,16 @@ pub(crate) fn search(root: &Path, options: &Value) -> Result<Value, String> {
     let mut bytes = 0;
     let mut examined = 0;
     let mut truncated = false;
+    let config = crate::config::read_config(root);
+    let output_rel = crate::config::skippable_output_rel(&config);
     for entry in WalkDir::new(root)
         .follow_links(false)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0
-                || (!e.file_name().to_string_lossy().starts_with('.')
-                    && !matches!(
-                        e.file_name().to_str(),
-                        Some("node_modules" | "target" | "dist" | "__pycache__" | "venv")
-                    ))
+                || (crate::config::should_keep_walk_entry(root, e, output_rel.as_deref())
+                    && !e.file_name().to_string_lossy().starts_with('.'))
         })
     {
         let entry = match entry {
@@ -276,10 +275,30 @@ mod tests {
             "# 😀 日本語\n😀 target TARGET\n",
         )
         .unwrap();
-        for dir in [".git", ".munin", "node_modules", "target"] {
+        for dir in [".git", ".munin", ".venv", "venv", "node_modules", "target", "__pycache__", "manual"] {
             fs::create_dir(root.path().join(dir)).unwrap();
             fs::write(root.path().join(dir).join("ignored.md"), "target").unwrap();
         }
+        // Default output ("manual") and published site directories (.moduleloom-site-files.json) are skipped.
+        fs::create_dir(root.path().join("site-user")).unwrap();
+        fs::write(root.path().join("site-user/.moduleloom-site-files.json"), "[]").unwrap();
+        fs::write(root.path().join("site-user/ignored.md"), "target").unwrap();
+        let default_res = search(
+            root.path(),
+            &json!({"query":"target","case_sensitive":false}),
+        )
+        .unwrap();
+        assert_eq!(default_res["matches"].as_array().unwrap().len(), 2);
+
+        // Custom configured output ("published_site") is also excluded even without the site manifest.
+        fs::remove_dir_all(root.path().join("manual")).unwrap();
+        fs::write(
+            root.path().join("manual_setting.json"),
+            r#"{"docs":"docs","output":"published_site"}"#,
+        )
+        .unwrap();
+        fs::create_dir(root.path().join("published_site")).unwrap();
+        fs::write(root.path().join("published_site/ignored.md"), "target").unwrap();
         let result = search(
             root.path(),
             &json!({"query":"target","case_sensitive":false}),

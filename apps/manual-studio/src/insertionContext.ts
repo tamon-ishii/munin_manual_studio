@@ -55,7 +55,12 @@ export function setRecentInsertionTarget(root: string, target: RecentInsertionTa
   }
 }
 
+export function formatAssetMarkdownPath(relativePath: string): string {
+  return /[\s<>()]/.test(relativePath) ? `<${relativePath}>` : relativePath;
+}
+
 export function formatAssetMarkdownReference(assetPath: string, relativePath: string, alt?: string): string {
-  const label = alt || assetPath.split('/').at(-1) || '画像';
-  return `![${label}](<${relativePath}>)`;
+  const rawLabel = alt !== undefined ? alt : (assetPath.split('/').at(-1) || '画像');
+  const label = rawLabel.replace(/[\r\n]+/g, ' ').replace(/[\[\]\\]/g, '\\$&');
+  return `![${label}](${formatAssetMarkdownPath(relativePath)})`;
 }

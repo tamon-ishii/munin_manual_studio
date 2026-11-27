@@ -247,9 +247,14 @@ pub fn apply(
     expected_sha256: &str,
     content: Option<&str>,
 ) -> Result<Value, String> {
+    let _lock = crate::workflow::page_lock(root, page)?;
     let mut snapshot = load_snapshot(root, id)?;
     let file_path = project_path(root, page)?;
-    if file_path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+    if !file_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
         return Err("Markdownファイル以外は変更トレーから操作できません。".into());
     }
     let current_sha = match fs::read(&file_path) {

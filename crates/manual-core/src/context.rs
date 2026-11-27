@@ -2,8 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-use crate::analyze_directory;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplicationContext {
     pub name: String,
@@ -64,27 +62,11 @@ pub fn build_application_context(root: &Path) -> ApplicationContext {
         }
     }
 
-    // 3. Run AST Analysis
-    let mut key_modules = Vec::new();
-    let mut key_classes = Vec::new();
-    let mut key_functions = Vec::new();
-    let mut modules_count = 0;
-    let mut cycles_count = 0;
-
-    if let Ok(res) = analyze_directory(root) {
-        modules_count = res.modules.len();
-        cycles_count = res.cycles.len();
-
-        for m in res.modules.iter().take(20) {
-            key_modules.push(m.id.clone());
-            for c in m.classes.iter().take(5) {
-                key_classes.push(format!("{}.{}", m.id, c.name));
-            }
-            for f in m.functions.iter().take(5) {
-                key_functions.push(format!("{}.{}", m.id, f.name));
-            }
-        }
-    }
+    let key_modules = Vec::new();
+    let key_classes = Vec::new();
+    let key_functions = Vec::new();
+    let modules_count = 0;
+    let cycles_count = 0;
 
     let mut p = String::new();
     p.push_str("# アプリケーション仕様と構成情報\n");
@@ -92,9 +74,7 @@ pub fn build_application_context(root: &Path) -> ApplicationContext {
     if !description.is_empty() {
         p.push_str(&format!("- 概要: {description}\n"));
     }
-    p.push_str(&format!(
-        "- 総モジュール数: {modules_count} 件, 循環インポート: {cycles_count} 件\n\n"
-    ));
+    p.push('\n');
 
     if !readme_summary.is_empty() {
         p.push_str("## README 抜粋\n");
@@ -102,27 +82,12 @@ pub fn build_application_context(root: &Path) -> ApplicationContext {
         p.push_str("\n\n");
     }
 
-    if !key_modules.is_empty() {
-        p.push_str("## 主要な Python モジュール (AST抽出)\n");
-        for m in key_modules.iter().take(12) {
-            p.push_str(&format!("- `{m}`\n"));
-        }
-        p.push('\n');
+    let target = crate::target_application::context(root);
+    if !target.is_null() {
+        p.push_str(&format!(
+            "## 対象アプリケーション（利用者が設定した起動情報）\n{target}\n\n"
+        ));
     }
-
-    if !key_classes.is_empty() {
-        p.push_str("## 主要なクラス & 関数\n");
-        for c in key_classes.iter().take(8) {
-            p.push_str(&format!("- クラス: `{c}`\n"));
-        }
-        for f in key_functions.iter().take(8) {
-            p.push_str(&format!("- 関数: `{f}`\n"));
-        }
-        p.push('\n');
-    }
-
-    let target=crate::target_application::context(root);
-    if !target.is_null(){p.push_str(&format!("## 対象アプリケーション（利用者が設定した起動情報）\n{target}\n\n"));}
     ApplicationContext {
         name,
         version,

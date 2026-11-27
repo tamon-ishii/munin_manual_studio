@@ -9,7 +9,7 @@
   { id: 'deleteLine', label: '行を削除', keys: ['Mod+Shift+K'], scope: 'editor' },
   { id: 'bold', label: '太字', keys: ['Mod+B'], scope: 'editor' },
   { id: 'italic', label: '斜体', keys: ['Mod+I'], scope: 'editor' },
-  { id: 'link', label: 'リンク', keys: [], scope: 'editor' },
+  { id: 'link', label: 'リンク', keys: ['Mod+K'], scope: 'editor' },
   { id: 'preview', label: '編集・分割・プレビューの切替', keys: ['Mod+Shift+V'], scope: 'global' },
   { id: 'refresh', label: 'プレビューを再読込', keys: [], scope: 'global' },
   { id: 'treeSearch', label: 'ファイル名・パスを検索', keys: ['Mod+P'], scope: 'global' },
@@ -19,7 +19,7 @@
   { id: 'sendToTerminal', label: 'AIターミナルへ送る', keys: ['Mod+Shift+T'], scope: 'global' },
   { id: 'insertAiNote', label: 'AIメモを挿入', keys: ['Mod+Shift+M'], scope: 'editor' },
   { id: 'shortcutHelp', label: 'キーボード操作一覧を表示', keys: ['Mod+/'], scope: 'global' },
-  { id: 'settings', label: '設定を開く', keys: ['Mod+,', 'Mod+K Mod+S'], scope: 'global' },
+  { id: 'settings', label: '設定を開く', keys: ['Mod+,'], scope: 'global' },
 ] as const;
 export type ShortcutCommand = typeof shortcutCommands[number]['id'];
 export type ShortcutBindings = Record<ShortcutCommand, string[]>;

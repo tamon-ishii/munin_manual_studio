@@ -8,8 +8,18 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::UNIX_EPOCH,
 };
+
+static HTML_IMAGES_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#).unwrap()
+});
+static HTML_COMMENT_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?s)<!--.*?-->").unwrap());
+static SCREENSHOT_REF_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"<!--\s*screenshot:ref\s+id=([a-z0-9-]+)\s*-->").unwrap()
+});
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Directory {
@@ -106,17 +116,16 @@ pub(crate) struct ProjectIndex {
     root: PathBuf,
     old: Index,
     next: Index,
+    cache_existed: bool,
     pub files: Vec<PathBuf>,
-    #[cfg(test)]
     pub directories_read: usize,
-    #[cfg(test)]
     pub documents_read: usize,
 }
 impl ProjectIndex {
     pub fn scan(root: &Path) -> Result<Self, String> {
-        let old = read_cache::<Index>(root, "index.json")
-            .filter(|v| v.version == 1)
-            .unwrap_or_default();
+        let loaded = read_cache::<Index>(root, "index.json").filter(|v| v.version == 1);
+        let cache_existed = loaded.is_some();
+        let old = loaded.unwrap_or_default();
         let documents = old.documents.clone();
         let mut index = Self {
             root: root.to_path_buf(),
@@ -126,10 +135,9 @@ impl ProjectIndex {
                 documents,
                 ..Index::default()
             },
+            cache_existed,
             files: Vec::new(),
-            #[cfg(test)]
             directories_read: 0,
-            #[cfg(test)]
             documents_read: 0,
         };
         index.visit("")?;
@@ -151,10 +159,7 @@ impl ProjectIndex {
         let entries = if let Some(cached) = cached {
             cached.entries.clone()
         } else {
-            #[cfg(test)]
-            {
-                self.directories_read += 1;
-            }
+            self.directories_read += 1;
             let mut entries = fs::read_dir(&directory)
                 .map_err(|e| e.to_string())?
                 .filter_map(|entry| {
@@ -230,27 +235,20 @@ impl ProjectIndex {
         {
             cached.clone()
         } else {
-            #[cfg(test)]
-            {
-                self.documents_read += 1;
-            }
+            self.documents_read += 1;
             let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
             let mut document = Document {
                 stamp: fingerprint,
                 ..Document::default()
             };
-            let html_images =
-                regex::Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#).unwrap();
             for (event, range) in Parser::new(&text).into_offset_iter() {
                 let images: Vec<_> = match event {
                     Event::Start(Tag::Image { dest_url, .. }) => {
                         vec![(dest_url.to_string(), range)]
                     }
                     Event::Html(html) | Event::InlineHtml(html) => {
-                        let stripped = regex::Regex::new(r"(?s)<!--.*?-->")
-                            .unwrap()
-                            .replace_all(&html, "");
-                        html_images
+                        let stripped = HTML_COMMENT_RE.replace_all(&html, "");
+                        HTML_IMAGES_RE
                             .captures_iter(&stripped)
                             .map(|cap| {
                                 let m = cap.get(0).unwrap();
@@ -274,9 +272,7 @@ impl ProjectIndex {
                 }
             }
             let ignored = task::ignored_tag_ranges(&text);
-            let markers =
-                regex::Regex::new(r"<!--\s*screenshot:ref\s+id=([a-z0-9-]+)\s*-->").unwrap();
-            document.screenshots = markers
+            document.screenshots = SCREENSHOT_REF_RE
                 .captures_iter(&text)
                 .filter(|cap| !task::is_inside_ranges(&cap.get(0).unwrap().range(), &ignored))
                 .map(|cap| cap[1].to_string())
@@ -287,10 +283,26 @@ impl ProjectIndex {
         Ok(document)
     }
     pub fn save(&self) {
+        let dirs_changed = self.next.directories.len() != self.old.directories.len()
+            || self
+                .old
+                .directories
+                .keys()
+                .any(|k| !self.next.directories.contains_key(k));
         let mut next = self.next.clone();
+        let before_docs = next.documents.len();
         next.documents
             .retain(|path, _| project_path(&self.root, path).is_ok_and(|p| p.is_file()));
-        write_cache(&self.root, "index.json", &next);
+        let pruned =
+            next.documents.len() != before_docs || next.documents.len() != self.old.documents.len();
+        if !self.cache_existed
+            || self.directories_read > 0
+            || self.documents_read > 0
+            || pruned
+            || dirs_changed
+        {
+            write_cache(&self.root, "index.json", &next);
+        }
     }
 }
 
@@ -313,11 +325,18 @@ mod tests {
         // Creating the optional cache directory changes the project root once.
         let warmup = ProjectIndex::scan(root.path()).unwrap();
         warmup.save();
+        let cache_file = cache_path(root.path(), "index.json").unwrap();
+        let before_warm_mtime = fs::metadata(&cache_file).unwrap().modified().unwrap();
         let mut warm = ProjectIndex::scan(root.path()).unwrap();
         warm.document(&first).unwrap();
         warm.document(&second).unwrap();
         assert_eq!(warm.directories_read, 0);
         assert_eq!(warm.documents_read, 0);
+        warm.save();
+        assert_eq!(
+            fs::metadata(&cache_file).unwrap().modified().unwrap(),
+            before_warm_mtime
+        );
         fs::write(&second, "![changed](other.png)").unwrap();
         let mut changed = ProjectIndex::scan(root.path()).unwrap();
         assert_eq!(changed.document(&first).unwrap().images[0].url, "a.png");

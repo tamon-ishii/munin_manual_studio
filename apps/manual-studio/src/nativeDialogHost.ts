@@ -17,11 +17,11 @@ export async function hostNativeDialog(dialog:HTMLDialogElement):Promise<void>{
   if(hosts.has(dialog)||!dialog.open||!dialog.isConnected)return;
   hosts.add(dialog);
   const session=crypto.randomUUID();
-  let destroyed=false,ready=false,queued=false,nextId=0,ack=0;
+  let destroyed=false,ready=false,queued=false,nextId=0,ack=0,lastSnapshotKey='';
   let child:import('@tauri-apps/api/webviewWindow').WebviewWindow|null=null;
   let unlistenClose:(()=>void)|undefined;
   const ids=new WeakMap<Element,string>();
-  const channel=await createWindowChannel<DialogMessage>(`dialog-${session}`);
+  const channel=await createWindowChannel<DialogMessage>(`dialog-${session}`,`dialog-${session}`);
   if(!dialog.open||!dialog.isConnected){channel.close();hosts.delete(dialog);return;}
   const assignIds=()=>{
     for(const element of [dialog,...dialog.querySelectorAll('*')]){
@@ -36,7 +36,11 @@ export async function hostNativeDialog(dialog:HTMLDialogElement):Promise<void>{
     clone.classList.remove('native-dialog-source','dialog-expanded');
     removeNativeWindowControls(clone);
     const focused=document.activeElement instanceof Element?ids.get(document.activeElement):undefined;
-    channel.postMessage({type:'snapshot',snapshot:{html:clone.outerHTML,fields:dialogFields(dialog),theme:currentTheme(),focus:focused,ack}});
+    const payload={html:clone.outerHTML,fields:dialogFields(dialog),theme:currentTheme(),focus:focused,ack};
+    const key=JSON.stringify(payload);
+    if(key===lastSnapshotKey)return;
+    lastSnapshotKey=key;
+    channel.postMessage({type:'snapshot',snapshot:payload});
   };
   const schedule=()=>{if(!queued&&!destroyed){queued=true;requestAnimationFrame(snapshot);}};
   const observer=new MutationObserver(schedule);

@@ -5,11 +5,56 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::UNIX_EPOCH,
 };
+
+static RESOURCE_ID_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u128, u64), Option<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn cached_resource_id(root: &Path, path: &str) -> Result<Option<String>, String> {
+    let abs_path = project_path(root, path)?;
+    if !abs_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return Ok(None);
+    }
+    let meta = fs::metadata(&abs_path).map_err(|e| e.to_string())?;
+    if meta.len() > 32_000_000 {
+        return Err("画像が大きすぎます。".into());
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (abs_path.clone(), mtime_ns, meta.len());
+    if mtime_ns != 0 {
+        if let Ok(guard) = RESOURCE_ID_CACHE.lock() {
+            if let Some(cached) = guard.get(&key) {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let bytes = fs::read(&abs_path).map_err(|e| e.to_string())?;
+    let id = resource_id(&bytes);
+    if mtime_ns != 0 {
+        if let Ok(mut guard) = RESOURCE_ID_CACHE.lock() {
+            if guard.len() > 4096 {
+                guard.clear();
+            }
+            guard.insert(key, id.clone());
+        }
+    }
+    Ok(id)
+}
 
 pub const ID_KEY: &str = "munin:resource-id";
 const HOME: &str = ".munin/capture-resources";
@@ -544,18 +589,21 @@ pub fn generate(
         }
     }
     if edited.is_none() {
-        if let Some(d) = r
+        if let Some(pos) = r
             .derived
             .iter()
-            .find(|d| variant.map_or(d.id == "default", |v| d.id == v))
+            .position(|d| variant.map_or(d.id == "default", |v| d.id == v))
         {
-            if fs::read(project_path(root, &d.path)?)
-                .map(|b| hash(&b) == d.sha256)
-                .unwrap_or(false)
-            {
-                return Ok(d.clone());
+            let target = project_path(root, &r.derived[pos].path)?;
+            match fs::read(&target) {
+                Ok(b) if hash(&b) == r.derived[pos].sha256 => return Ok(r.derived[pos].clone()),
+                Ok(_) => return Err("生成画像が外部変更されています。".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    r.derived.remove(pos);
+                    save(root, &r)?;
+                }
+                Err(error) => return Err(error.to_string()),
             }
-            return Err("生成画像が欠落または外部変更されています。".into());
         }
     }
     let derived_id = variant.map(str::to_owned).unwrap_or_else(|| {
@@ -566,8 +614,14 @@ pub fn generate(
         }
     });
     valid(&derived_id)?;
-    if r.derived.iter().any(|d| d.id == derived_id) {
-        return Err("派生画像は既に存在します。".into());
+    if let Some(pos) = r.derived.iter().position(|d| d.id == derived_id) {
+        let target = project_path(root, &r.derived[pos].path)?;
+        if !target.exists() {
+            r.derived.remove(pos);
+            save(root, &r)?;
+        } else {
+            return Err("派生画像は既に存在します。".into());
+        }
     }
     let bytes = match edited {
         Some(b) => b.to_vec(),
@@ -655,13 +709,11 @@ pub fn list(root: &Path) -> Result<Value, String> {
     let usage = resources::usages(root)?;
     let mut identities: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for (path, refs) in &usage {
-        if let Ok(bytes) = resources::image_bytes(root, path) {
-            if let Some(id) = resource_id(&bytes) {
-                for reference in refs {
-                    let mut v = reference.clone();
-                    v["path"] = json!(path);
-                    identities.entry(id.clone()).or_default().push(v);
-                }
+        if let Ok(Some(id)) = cached_resource_id(root, path) {
+            for reference in refs {
+                let mut v = reference.clone();
+                v["path"] = json!(path);
+                identities.entry(id.clone()).or_default().push(v);
             }
         }
     }
@@ -675,12 +727,25 @@ pub fn list(root: &Path) -> Result<Value, String> {
     Ok(json!({"items":items,"latest_trash":latest_trash(root)}))
 }
 pub fn thumbnail(root: &Path, id: &str, pending: bool) -> Result<String, String> {
-    let path = if pending {
-        let r = load(root, id)?;
-        revision_path(root, id, r.pending.as_deref().ok_or("候補がありません。")?)?
+    let r = load(root, id)?;
+    let rev = if pending {
+        r.pending.as_deref().ok_or("候補がありません。")?
     } else {
-        source(root, id)?
+        &r.revision
     };
+    valid(rev)?;
+    let kind = if pending { "pending" } else { "current" };
+    let cache_file = project_path(
+        root,
+        &format!(".munin/cache/capture-thumbs/{}-{kind}-{rev}.png", r.id),
+    )?;
+    if let Ok(cached) = fs::read(&cache_file) {
+        return Ok(format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(cached)
+        ));
+    }
+    let path = revision_path(root, id, rev)?;
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let image = image::load_from_memory(&bytes)
         .map_err(|e| e.to_string())?
@@ -689,9 +754,11 @@ pub fn thumbnail(root: &Path, id: &str, pending: bool) -> Result<String, String>
     image
         .write_to(&mut out, image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
+    let thumb_bytes = out.into_inner();
+    let _ = atomic(&cache_file, &thumb_bytes);
     Ok(format!(
         "data:image/png;base64,{}",
-        STANDARD.encode(out.into_inner())
+        STANDARD.encode(thumb_bytes)
     ))
 }
 
@@ -1320,5 +1387,35 @@ mod tests {
         assert_eq!(catalog(root).unwrap().len(), 3);
         assert!(list(root).unwrap()["latest_trash"].is_null());
         assert!(restore_trash(root, Some(trash_dir)).is_err());
+    }
+
+    #[test]
+    fn generate_prunes_missing_derived_file_and_thumbnail_writes_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let r = register(root, &private(5), "削除後再生成").unwrap();
+        let d1 = generate(root, &r.id, None, None).unwrap();
+        let disk_path = project_path(root, &d1.path).unwrap();
+        assert!(disk_path.is_file());
+
+        // Simulate external / Asset Organizer deletion of the derived PNG.
+        fs::remove_file(&disk_path).unwrap();
+        assert!(!disk_path.exists());
+
+        let d2 = generate(root, &r.id, None, None).unwrap();
+        assert_eq!(d2.path, d1.path);
+        assert!(disk_path.is_file());
+
+        // Thumbnail should create disk cache under .munin/cache/capture-thumbs/.
+        let thumb1 = thumbnail(root, &r.id, false).unwrap();
+        assert!(thumb1.starts_with("data:image/png;base64,"));
+        let thumb_cache = project_path(
+            root,
+            &format!(".munin/cache/capture-thumbs/{}-current-{}.png", r.id, r.revision),
+        )
+        .unwrap();
+        assert!(thumb_cache.is_file());
+        let thumb2 = thumbnail(root, &r.id, false).unwrap();
+        assert_eq!(thumb1, thumb2);
     }
 }

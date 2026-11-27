@@ -1,3 +1,13 @@
+fn parse_request_arg(raw: &str, mut stdin: impl std::io::Read) -> Result<serde_json::Value, String> {
+    if raw == "-" {
+        let mut buf = String::new();
+        stdin.read_to_string(&mut buf).map_err(|error| error.to_string())?;
+        serde_json::from_str(&buf).map_err(|error| error.to_string())
+    } else {
+        serde_json::from_str(raw).map_err(|error| error.to_string())
+    }
+}
+
 fn main() {
     let mut mcp_args = std::env::args_os().skip(1);
     if mcp_args.next().as_deref() == Some(std::ffi::OsStr::new(manual_core::mcp::FLAG)) {
@@ -23,7 +33,7 @@ fn main() {
     let result = if args.get(1).map(String::as_str) == Some("--request") {
         args.get(2)
             .ok_or("--request requires JSON".into())
-            .and_then(|raw| serde_json::from_str(raw).map_err(|error| error.to_string()))
+            .and_then(|raw| parse_request_arg(raw, std::io::stdin().lock()))
             .and_then(manual_core::request)
     } else {
         let mut root = ".";
@@ -64,5 +74,23 @@ fn main() {
             eprintln!("{error}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_request_arg;
+
+    #[test]
+    fn request_arg_supports_inline_json_and_stdin_dash() {
+        let inline = parse_request_arg(r#"{"root":".","action":"state"}"#, std::io::empty()).unwrap();
+        assert_eq!(inline["action"], "state");
+
+        let payload = br#"{"root":"/tmp/project","action":"editor-save","options":{"content":"hello"}}"#;
+        let from_stdin = parse_request_arg("-", std::io::Cursor::new(payload.as_slice())).unwrap();
+        assert_eq!(from_stdin["action"], "editor-save");
+        assert_eq!(from_stdin["options"]["content"], "hello");
+
+        assert!(parse_request_arg("-", std::io::Cursor::new(b"{not-json".as_slice())).is_err());
     }
 }

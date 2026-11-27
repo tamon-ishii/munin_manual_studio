@@ -1,6 +1,6 @@
 use crate::{
     capture_resources,
-    config::{project_page_path, project_path, read_config},
+    config::{normalize_rel_path, project_page_path, project_path, read_config},
     glossary,
     task::{self, get_code_block_ranges, is_inside_ranges},
 };
@@ -12,7 +12,24 @@ use std::{
     fs,
     ops::Range,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
+
+static HTML_COMMENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+static FULLWIDTH_PAREN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"（(\d{1,2})）").unwrap());
+static ASCII_PAREN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\((\d{1,2})\)").unwrap());
+static QUOTED_UI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"「([^「」\n]{2,40})」|\*\*([^*\n]{2,40})\*\*|`([^`\n]{2,40})`").unwrap()
+});
+static HEADING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^#{1,6}\s+").unwrap());
+static AI_NOTE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<!--\s*ai-note\s*:\s*(.*?)\s*-->").unwrap());
+static HTML_LINKS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)(href|src)\s*=\s*["']([^"']+)["']"#).unwrap());
 
 const CIRCLED_NUMBERS: [char; 20] = [
     '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩',
@@ -233,16 +250,13 @@ fn strip_code_fences(section: &str) -> String {
         }
         out
     };
-    let comment_re = Regex::new(r"(?s)<!--.*?-->").unwrap();
-    comment_re.replace_all(&without_fences, "").into_owned()
+    HTML_COMMENT_RE.replace_all(&without_fences, "").into_owned()
 }
 
 fn extract_text_steps(section: &str) -> (Vec<u32>, BTreeSet<u32>) {
     let plain = strip_code_fences(section);
     let mut order = Vec::new();
     let mut set = BTreeSet::new();
-    let fullwidth_paren_re = Regex::new(r"（(\d{1,2})）").unwrap();
-    let ascii_paren_re = Regex::new(r"\((\d{1,2})\)").unwrap();
 
     // Collect positions of both circled numbers and parenthesized step markers in order.
     let mut events: Vec<(usize, u32)> = Vec::new();
@@ -251,7 +265,7 @@ fn extract_text_steps(section: &str) -> (Vec<u32>, BTreeSet<u32>) {
             events.push((byte_idx, (pos + 1) as u32));
         }
     }
-    for cap in fullwidth_paren_re.captures_iter(&plain) {
+    for cap in FULLWIDTH_PAREN_RE.captures_iter(&plain) {
         if let (Some(m), Some(num)) = (cap.get(0), cap.get(1)) {
             if let Ok(step) = num.as_str().parse::<u32>() {
                 if (1..=20).contains(&step) {
@@ -260,7 +274,7 @@ fn extract_text_steps(section: &str) -> (Vec<u32>, BTreeSet<u32>) {
             }
         }
     }
-    for cap in ascii_paren_re.captures_iter(&plain) {
+    for cap in ASCII_PAREN_RE.captures_iter(&plain) {
         if let (Some(m), Some(num)) = (cap.get(0), cap.get(1)) {
             let prev = plain[..m.start()].chars().next_back();
             let looks_like_step_ref = match prev {
@@ -307,9 +321,8 @@ fn levenshtein(a: &str, b: &str) -> usize {
 
 fn extract_quoted_ui_labels(section: &str) -> Vec<String> {
     let plain = strip_code_fences(section);
-    let re = Regex::new(r"「([^「」\n]{2,40})」|\*\*([^*\n]{2,40})\*\*|`([^`\n]{2,40})`").unwrap();
     let mut labels = Vec::new();
-    for cap in re.captures_iter(&plain) {
+    for cap in QUOTED_UI_RE.captures_iter(&plain) {
         let raw = cap
             .get(1)
             .or_else(|| cap.get(2))
@@ -329,9 +342,8 @@ fn explanation_section<'a>(
     next_boundary: usize,
 ) -> &'a str {
     let slice = &content[image_end..next_boundary.min(content.len())];
-    let heading_re = Regex::new(r"(?m)^#{1,6}\s+").unwrap();
     let fences = get_code_block_ranges(slice);
-    for m in heading_re.find_iter(slice) {
+    for m in HEADING_RE.find_iter(slice) {
         if !is_inside_ranges(&(m.start()..m.end()), &fences) {
             return &slice[..m.start()];
         }
@@ -516,7 +528,7 @@ fn check_markits_consistency(
 }
 
 fn check_ai_notes(page: &str, content: &str) -> Vec<Value> {
-    let re = Regex::new(r"(?s)<!--\s*ai-note\s*:\s*(.*?)\s*-->").unwrap();
+    let re = &*AI_NOTE_RE;
     let fences = get_code_block_ranges(content);
     let mut issues = Vec::new();
     for cap in re.captures_iter(content) {
@@ -554,24 +566,56 @@ pub fn check(root: &Path) -> Result<Value, String> {
 pub fn check_page(root: &Path, target_page: Option<&str>) -> Result<Value, String> {
     let config = read_config(root);
     let files = task::collect_target_markdown_files(root, &config);
+    let docs_norm = normalize_rel_path(&config.docs);
+    let docs_prefix = if docs_norm.is_empty() || docs_norm == "." {
+        String::new()
+    } else {
+        format!("{docs_norm}/")
+    };
+    let docs_raw = if docs_norm.is_empty() || docs_norm == "." {
+        root.to_path_buf()
+    } else {
+        root.join(&docs_norm)
+    };
+    let canonical_root = root.canonicalize().ok();
     let target_filter = target_page
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(|p| p.replace('\\', "/"));
+        .map(normalize_rel_path)
+        .filter(|p| !p.is_empty());
     let glossary_terms = glossary::load(root).map(|g| g.terms).unwrap_or_default();
     let mut issues = Vec::new();
 
     for (page, path) in files {
         if let Some(filter) = &target_filter {
-            let docs_prefix = format!("{}/", config.docs.trim_end_matches('/'));
-            let short = page.strip_prefix(&docs_prefix).unwrap_or(&page);
-            if &page != filter && short != filter {
+            let page_norm = normalize_rel_path(&page);
+            let rel_norm = path
+                .strip_prefix(root)
+                .ok()
+                .or_else(|| canonical_root.as_ref().and_then(|cr| path.strip_prefix(cr).ok()))
+                .map(|p| normalize_rel_path(&p.to_string_lossy()))
+                .unwrap_or_else(|| page_norm.clone());
+            let short = if docs_prefix.is_empty() {
+                page_norm.as_str()
+            } else {
+                page_norm.strip_prefix(&docs_prefix).unwrap_or(&page_norm)
+            };
+            let rel_short = if !docs_prefix.is_empty()
+                && (rel_norm.starts_with(&docs_prefix) || path.starts_with(&docs_raw))
+            {
+                rel_norm.strip_prefix(&docs_prefix).unwrap_or(&rel_norm)
+            } else {
+                rel_norm.as_str()
+            };
+            if &page_norm != filter
+                && &rel_norm != filter
+                && short != filter
+                && rel_short != filter
+            {
                 continue;
             }
         }
         let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let content = crate::legacy_ai::plain_markdown(&content, Some(&root.join("manual/ai")));
-        let html_links = Regex::new(r#"(?i)(href|src)\s*=\s*["']([^"']+)["']"#).unwrap();
+        let html_links = &*HTML_LINKS_RE;
         let links: Vec<(String, bool, Range<usize>)> =
             Parser::new_ext(&content, Options::all())
                 .into_offset_iter()
@@ -583,9 +627,7 @@ pub fn check_page(root: &Path, target_page: Option<&str>) -> Result<Value, Strin
                         vec![(dest_url.to_string(), false, range)]
                     }
                     Event::Html(html) | Event::InlineHtml(html) => {
-                        let stripped = Regex::new(r"(?s)<!--.*?-->")
-                            .unwrap()
-                            .replace_all(&html, "");
+                        let stripped = HTML_COMMENT_RE.replace_all(&html, "");
                         html_links
                             .captures_iter(&stripped)
                             .map(|cap| {
@@ -843,5 +885,38 @@ mod tests {
             .iter()
             .any(|i| i["kind"] == "glossary_violation" && i["snippet"] == "フォルダ"));
         assert!(require_ready(root.path()).is_ok());
+    }
+
+    #[test]
+    fn check_page_matches_normalized_docs_and_backslash_filters() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("docs/sub")).unwrap();
+        fs::write(
+            root.path().join("manual_setting.json"),
+            r#"{"docs":"./docs/","targets":["docs"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("docs/index.md"),
+            "# Home\n[Broken](missing-a.md)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("docs/sub/guide.md"),
+            "# Guide\n[Broken](missing-b.md)\n",
+        )
+        .unwrap();
+
+        for filter in [
+            "./docs/sub/guide.md",
+            "docs\\sub\\guide.md",
+            "./sub\\guide.md",
+            "sub/guide.md",
+        ] {
+            let report = check_page(root.path(), Some(filter)).unwrap();
+            let issues = report["issues"].as_array().unwrap();
+            assert_eq!(issues.len(), 1, "filter={filter}: {issues:?}");
+            assert_eq!(issues[0]["page"], "sub/guide.md");
+        }
     }
 }

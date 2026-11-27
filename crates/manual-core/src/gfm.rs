@@ -43,6 +43,7 @@ pub fn options() -> Options {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_GFM
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
 }
 static LINKS: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
@@ -165,8 +166,18 @@ fn text_links<'a>(text: CowStr<'a>) -> Vec<Event<'a>> {
 pub fn events(content: &str) -> Vec<Event<'_>> {
     let mut result = Vec::new();
     let mut blocked = 0;
+    let mut in_metadata = false;
     for event in Parser::new_ext(content, options()) {
         match &event {
+            Event::Start(Tag::MetadataBlock(_)) => {
+                in_metadata = true;
+                continue;
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                in_metadata = false;
+                continue;
+            }
+            _ if in_metadata => continue,
             Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => blocked += 1,
             Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => blocked -= 1,
             _ => {}
@@ -271,5 +282,12 @@ mod tests {
         assert!(output.contains("    - A\n    - B"));
         assert!(output.contains("```md\n> [!WARNING]\n> literal\n```"));
         assert!(source.starts_with("> [!TIP]"));
+    }
+    #[test]
+    fn yaml_frontmatter_is_suppressed_from_rendered_html() {
+        let value = html("---\ntitle: Test\nauthor: Munin\n---\n\n# Heading\n\nBody\n");
+        assert!(value.contains("<h1>Heading</h1>"), "{value}");
+        assert!(!value.contains("title: Test"), "{value}");
+        assert!(!value.contains("<h2>"), "{value}");
     }
 }

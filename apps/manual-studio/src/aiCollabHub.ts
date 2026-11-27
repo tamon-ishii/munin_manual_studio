@@ -25,6 +25,7 @@ export interface AiCollabHubOptions {
     excerpt?: string;
     defaultInstruction: string;
   }) => Promise<void>;
+  onRefreshWorkspace?: () => Promise<void>;
   reportStatus: (message: string, isError?: boolean) => void;
 }
 
@@ -1052,6 +1053,7 @@ function populateExportNavPanel(
         };
       });
       await options.rpc("publication-nav-save", { nav }, root);
+      await options.onRefreshWorkspace?.();
       statusEl.textContent = `目次順・公開設定（${nav.length}ページ）を保存しました。HTML出力時に反映されます。`;
       options.reportStatus("HTML出力の目次順・公開設定を保存しました。");
     } catch (error) {
@@ -1108,12 +1110,34 @@ function populateExportAudiencePanel(
   `;
 
   const engineSelect = audPanel.querySelector<HTMLSelectElement>("#hub-audience-build-engine")!;
-  try {
-    const savedEngine = localStorage.getItem("manual-studio-site-engine");
+  const syncFromSiteEngine = (savedEngine: string | null) => {
     if (savedEngine === "build-zensical") engineSelect.value = "zensical";
     else if (savedEngine === "build-single-html") engineSelect.value = "single-html";
     else if (savedEngine === "build-mkdocs") engineSelect.value = "mkdocs";
+  };
+  try {
+    syncFromSiteEngine(localStorage.getItem("manual-studio-site-engine"));
   } catch { /* Optional persistence */ }
+  engineSelect.addEventListener("change", () => {
+    const mapped =
+      engineSelect.value === "zensical"
+        ? "build-zensical"
+        : engineSelect.value === "single-html"
+          ? "build-single-html"
+          : "build-mkdocs";
+    try { localStorage.setItem("manual-studio-site-engine", mapped); } catch { /* Optional persistence */ }
+    window.dispatchEvent(new CustomEvent("manual-studio-site-engine-change", { detail: mapped }));
+  });
+  const onExternalEngineChange = (event: Event) => {
+    const next = (event as CustomEvent<string>).detail;
+    if (next) syncFromSiteEngine(next);
+  };
+  window.addEventListener("manual-studio-site-engine-change", onExternalEngineChange);
+  dialog.addEventListener(
+    "close",
+    () => window.removeEventListener("manual-studio-site-engine-change", onExternalEngineChange),
+    { once: true },
+  );
 
   let loaded = false;
   let pages: DashboardPage[] = [];

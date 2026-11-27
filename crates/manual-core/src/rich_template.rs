@@ -253,8 +253,13 @@ fn generate_with(
     }
     check()?;
     let context = crate::context::build_application_context(root);
-    let brief = fs::read_to_string(root.join("manual/brief.md"))
-        .unwrap_or_else(|_| crate::config::DEFAULT_BRIEF.to_string());
+    let internal_brief = root.join(".munin/brief.md");
+    let brief = if internal_brief.is_file() {
+        fs::read_to_string(&internal_brief).unwrap_or_else(|_| crate::config::DEFAULT_BRIEF.to_string())
+    } else {
+        fs::read_to_string(root.join("manual/brief.md"))
+            .unwrap_or_else(|_| crate::config::DEFAULT_BRIEF.to_string())
+    };
     let mut captures = vec![(
         initial,
         window["title"].as_str().unwrap_or("対象画面").to_string(),
@@ -364,8 +369,7 @@ fn generate_with(
             .as_array()
             .filter(|items| items.len() <= 30)
             .ok_or("画像の注釈が不正です。")?;
-        let scene =
-            json!({"annotations":crate::selection_capture::normalize_annotations(annotations)});
+        let scene = json!({"annotations": normalize_annotations(annotations)});
         let mut image = crate::markits_scene::render_tracked(&scene, bytes)
             .map_err(|e| format!("注釈を描画できません: {e}"))?;
         for key in [
@@ -465,6 +469,76 @@ fn generate_with(
         screenshots,
         plan: None,
     })
+}
+
+// The AI schema has shared optional fields, whereas MarkIts rejects fields
+// belonging to a different shape. Combine numbered rectangles into editable badges.
+fn normalize_annotations(annotations: &[Value]) -> Vec<Value> {
+    let mut result = Vec::new();
+    for annotation in annotations {
+        let kind = annotation["type"].as_str().unwrap_or("");
+        if kind == "rect"
+            && (annotation.get("step").is_some_and(|v| !v.is_null())
+                || annotations
+                    .iter()
+                    .any(|other| other["type"] == "badge" && other["target"] == annotation["target"]))
+        {
+            if let Some(step) = annotation
+                .get("step")
+                .filter(|v| {
+                    !v.is_null()
+                        && !annotations
+                            .iter()
+                            .any(|other| other["type"] == "badge" && other["target"] == annotation["target"])
+                })
+            {
+                result.push(json!({"type":"badge","target":annotation["target"],"step":step,"style":"step","target_box":true,"target_style":annotation.get("style").filter(|v|!v.is_null()).cloned().unwrap_or(json!("primary"))}));
+            }
+            continue;
+        }
+        let mut shape = serde_json::Map::new();
+        for key in ["type", "target", "style"] {
+            if let Some(value) = annotation.get(key).filter(|v| !v.is_null()) {
+                shape.insert(key.into(), value.clone());
+            }
+        }
+        if kind == "mosaic" {
+            if let Some(size) = annotation.get("block_size").filter(|value| !value.is_null()) {
+                shape.insert("block_size".into(), size.clone());
+            }
+        }
+        if matches!(kind, "badge" | "arrow" | "callout") {
+            if let Some(text) = annotation.get("text").filter(|v| !v.is_null()) {
+                shape.insert("text".into(), text.clone());
+            }
+        }
+        if matches!(kind, "badge" | "arrow") {
+            if let Some(step) = annotation.get("step").filter(|v| !v.is_null()) {
+                shape.insert("step".into(), step.clone());
+            }
+        }
+        if kind == "badge" {
+            shape.insert("style".into(), json!("step"));
+            shape.insert("target_box".into(), json!(true));
+            let rect = annotations
+                .iter()
+                .find(|other| other["type"] == "rect" && other["target"] == annotation["target"]);
+            shape.insert(
+                "target_style".into(),
+                rect.and_then(|r| r.get("style"))
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or(json!("primary")),
+            );
+        }
+        result.push(Value::Object(shape));
+        if matches!(kind, "rect" | "callout") {
+            if let Some(step) = annotation.get("step").filter(|v| !v.is_null()) {
+                result.push(json!({"type":"badge","target":annotation["target"],"step":step}));
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]

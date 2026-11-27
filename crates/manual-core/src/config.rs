@@ -508,6 +508,80 @@ pub fn project_path(root: &Path, value: &str) -> Result<PathBuf, String> {
     Ok(abs_target)
 }
 
+pub(crate) fn normalize_rel_path(value: &str) -> String {
+    value
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+pub(crate) fn is_ignored_dir_name(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "venv" | "node_modules" | "target" | "dist" | "__pycache__"
+        )
+}
+
+/// Resolve the normalized project-relative `config.output` path when it is safe
+/// to skip during directory walks (non-empty, not `.`, and not equal to or an ancestor of `config.docs`).
+pub(crate) fn skippable_output_rel(config: &ManualConfig) -> Option<String> {
+    let out = normalize_rel_path(&config.output);
+    if out.is_empty() || out == "." {
+        return None;
+    }
+    let docs = normalize_rel_path(&config.docs);
+    if !docs.is_empty() && docs != "." && (docs == out || docs.starts_with(&format!("{out}/"))) {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn is_skippable_output_path(root: &Path, path: &Path, output_rel: Option<&str>) -> bool {
+    let Some(out_rel) = output_rel else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let rel_norm = normalize_rel_path(&rel.to_string_lossy());
+    rel_norm == out_rel || rel_norm.starts_with(&format!("{out_rel}/"))
+}
+
+pub(crate) fn should_keep_walk_entry(
+    root: &Path,
+    entry: &walkdir::DirEntry,
+    output_rel: Option<&str>,
+) -> bool {
+    if is_skippable_output_path(root, entry.path(), output_rel) {
+        return false;
+    }
+    if entry.depth() == 0 {
+        return true;
+    }
+    if entry.file_type().is_dir() {
+        let name = entry.file_name().to_string_lossy();
+        if is_ignored_dir_name(&name) || crate::builder::is_published_site(entry.path()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn read_brief(root: &Path) -> Option<String> {
+    for rel in [".munin/brief.md", "manual/brief.md"] {
+        let path = root.join(rel);
+        if path.is_file() {
+            if let Ok(content) = fs::read_to_string(path) {
+                return Some(content);
+            }
+        }
+    }
+    None
+}
+
 pub fn save_settings(
     root: &Path,
     docs: &str,
@@ -540,13 +614,7 @@ pub fn save_settings_with_cli_models(
     let docs_path = project_path(root, docs)?;
     let output_path = validate_output_path(root, docs, &docs_path, output)?;
     let final_brief = if brief.trim().is_empty() {
-        let internal = root.join(".munin/brief.md");
-        let existing = if docs.trim() == "." && internal.is_file() { internal } else { root.join("manual/brief.md") };
-        if existing.is_file() {
-            fs::read_to_string(&existing).unwrap_or_else(|_| DEFAULT_BRIEF.to_string())
-        } else {
-            DEFAULT_BRIEF.to_string()
-        }
+        read_brief(root).unwrap_or_else(|| DEFAULT_BRIEF.to_string())
     } else {
         brief.to_string()
     };
@@ -668,17 +736,68 @@ pub fn save_settings_with_cli_models(
     };
 
     let dest = config_path(root);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let parent = dest.parent().ok_or("設定ファイルの保存先が不正です。")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let existing_file = if dest.is_file() {
+        Some(dest.clone())
+    } else {
+        let legacy = root.join("manual/config.json");
+        legacy.is_file().then_some(legacy)
+    };
+    let mut settings_map = match existing_file {
+        Some(path) => match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default(),
+            Err(_) => serde_json::Map::new(),
+        },
+        None => serde_json::Map::new(),
+    };
+    let serialized = serde_json::to_value(&config).map_err(|e| e.to_string())?;
+    if let serde_json::Value::Object(new_fields) = serialized {
+        for (key, value) in new_fields {
+            if key == "mkdocs" {
+                if let (Some(serde_json::Value::Object(existing_mkdocs)), serde_json::Value::Object(new_mkdocs)) =
+                    (settings_map.get_mut("mkdocs"), &value)
+                {
+                    for (mk_key, mk_val) in new_mkdocs {
+                        existing_mkdocs.insert(mk_key.clone(), mk_val.clone());
+                    }
+                    if config.mkdocs.theme_style.is_none() {
+                        existing_mkdocs.remove("theme_style");
+                    }
+                    if config.mkdocs.working_directory.is_empty() {
+                        existing_mkdocs.remove("working_directory");
+                    }
+                } else {
+                    settings_map.insert(key, value);
+                }
+            } else {
+                settings_map.insert(key, value);
+            }
+        }
     }
-    let json_bytes = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    fs::write(&dest, format!("{json_bytes}\n")).map_err(|e| e.to_string())?;
+    let mut json_bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(settings_map))
+        .map_err(|e| e.to_string())?;
+    json_bytes.push(b'\n');
+    let mut temp_cfg = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    use std::io::Write as _;
+    temp_cfg.write_all(&json_bytes).map_err(|e| e.to_string())?;
+    temp_cfg.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp_cfg.persist(&dest).map_err(|e| e.to_string())?;
 
-    let brief_path = if config.docs == "." { root.join(".munin/brief.md") } else { root.join("manual/brief.md") };
-    if let Some(parent) = brief_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let brief_path = root.join(".munin/brief.md");
+    if let Some(brief_parent) = brief_path.parent() {
+        fs::create_dir_all(brief_parent).map_err(|e| e.to_string())?;
+        let mut temp_brief =
+            tempfile::NamedTempFile::new_in(brief_parent).map_err(|e| e.to_string())?;
+        temp_brief
+            .write_all(format!("{}\n", final_brief.trim_end()).as_bytes())
+            .map_err(|e| e.to_string())?;
+        temp_brief.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp_brief.persist(&brief_path).map_err(|e| e.to_string())?;
     }
-    fs::write(&brief_path, format!("{}\n", final_brief.trim_end())).map_err(|e| e.to_string())?;
 
     Ok(config)
 }
@@ -979,5 +1098,37 @@ mod asset_tests {
         fs::write(root.path().join("docs/guide.md"), "# Guide").unwrap();
         let cfg = read_config(root.path());
         assert_eq!(cfg.docs, "docs");
+    }
+
+    #[test]
+    fn save_settings_preserves_unknown_top_level_and_mkdocs_keys() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("docs")).unwrap();
+        fs::write(
+            config_path(root.path()),
+            r#"{"docs":"docs","output":"site","custom_flag":42,"extra":{"k":"v"},"mkdocs":{"site_name":"Old","custom_mkdocs":true}}"#,
+        )
+        .unwrap();
+        save_settings(
+            root.path(),
+            "docs",
+            "site",
+            "Updated brief",
+            "codex",
+            "gpt-5",
+            "mkdocs",
+            "{}",
+            None,
+            Some("cli"),
+            None,
+            None,
+        )
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(config_path(root.path())).unwrap()).unwrap();
+        assert_eq!(saved["custom_flag"], 42);
+        assert_eq!(saved["extra"]["k"], "v");
+        assert_eq!(saved["mkdocs"]["custom_mkdocs"], true);
+        assert_eq!(saved["model"], "gpt-5");
     }
 }

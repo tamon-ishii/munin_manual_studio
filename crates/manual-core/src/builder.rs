@@ -485,11 +485,13 @@ fn stage_page_links(
 }
 
 fn strip_ai_notes_outside_code(content: &str) -> String {
+    static STRIP_COMMENTS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)[ \t]*<!--\s*(?:ai-note\s*:|ai:audience\b).*?-->[ \t]*\r?\n?").unwrap()
+    });
     let fences = crate::task::get_code_block_ranges(content);
-    let re = regex::Regex::new(r"(?s)[ \t]*<!--\s*ai-note\s*:.*?-->[ \t]*\r?\n?").unwrap();
     let mut out = String::with_capacity(content.len());
     let mut last = 0usize;
-    for m in re.find_iter(content) {
+    for m in STRIP_COMMENTS_RE.find_iter(content) {
         if crate::task::is_inside_ranges(&(m.start()..m.end()), &fences) {
             continue;
         }

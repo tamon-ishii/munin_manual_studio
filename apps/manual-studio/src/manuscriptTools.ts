@@ -1,5 +1,5 @@
 import type {Document} from './types';
-import {diffLines} from './generationReview';
+import {diffLines} from './selectableDiff';
 
 export interface ManuscriptOwner extends Document {root:string; session:number}
 export interface ManuscriptToolsOptions {

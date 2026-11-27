@@ -148,10 +148,37 @@ pub fn get_inline_code_ranges(
 }
 
 pub fn get_html_code_ranges(content: &str) -> Vec<std::ops::Range<usize>> {
+    static HTML_CODE_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?is)<(?:pre|code)\b[^>]*>.*?</(?:pre|code)>").unwrap());
     let mut ranges = Vec::new();
-    let re = Regex::new(r"(?is)<(?:pre|code)\b[^>]*>.*?</(?:pre|code)>").unwrap();
-    for m in re.find_iter(content) {
+    for m in HTML_CODE_RE.find_iter(content) {
         ranges.push(m.start()..m.end());
+    }
+    ranges
+}
+
+fn fact_comment_ranges(content: &str, fences: &[std::ops::Range<usize>]) -> Vec<std::ops::Range<usize>> {
+    static FACT_PREFIX_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"<!--\s*ai:fact\b\s*").unwrap());
+    let mut ranges = Vec::new();
+    let mut end = 0usize;
+    for marker in FACT_PREFIX_RE.find_iter(content) {
+        if marker.start() < end || is_inside_ranges(&(marker.start()..marker.end()), fences) {
+            continue;
+        }
+        let tail = &content[marker.end()..];
+        let mut json = serde_json::Deserializer::from_str(tail).into_iter::<serde_json::Value>();
+        if !matches!(json.next(), Some(Ok(_))) {
+            continue;
+        }
+        let consumed = json.byte_offset();
+        let after = &tail[consumed..];
+        let closing = after.trim_start();
+        if !closing.starts_with("-->") {
+            continue;
+        }
+        end = marker.end() + consumed + after.len() - closing.len() + 3;
+        ranges.push(marker.start()..end);
     }
     ranges
 }
@@ -161,9 +188,7 @@ pub fn ignored_tag_ranges(content: &str) -> Vec<std::ops::Range<usize>> {
     let inline = get_inline_code_ranges(content, &ranges);
     ranges.extend(inline);
     ranges.extend(get_html_code_ranges(content));
-    if let Ok(facts) = crate::fact::comment_ranges(content) {
-        ranges.extend(facts);
-    }
+    ranges.extend(fact_comment_ranges(content, &ranges));
     ranges
 }
 
@@ -341,20 +366,29 @@ pub fn collect_markdown_files(dir: &Path) -> Vec<PathBuf> {
 pub fn collect_target_markdown_files(root: &Path, config: &ManualConfig) -> Vec<(String, PathBuf)> {
     let mut files = Vec::new();
     let mut visited_paths = HashSet::new();
-    let templates = root.join(&config.docs);
-    let output = root.canonicalize().ok().and_then(|canonical| {
-        let output = crate::config::project_path(&canonical, &config.output).ok()?;
-        Some(root.join(output.strip_prefix(canonical).ok()?))
-    });
-    let is_output = |path: &Path| output.as_ref().is_some_and(|output| path.starts_with(output));
+    let docs_norm = crate::config::normalize_rel_path(&config.docs);
+    let templates = if docs_norm.is_empty() || docs_norm == "." {
+        root.to_path_buf()
+    } else {
+        root.join(&docs_norm)
+    };
+    let output_rel = crate::config::skippable_output_rel(config);
 
     for target in &config.targets {
-        let trimmed = target.trim();
+        let trimmed = crate::config::normalize_rel_path(target);
         if trimmed.is_empty() {
             continue;
         }
-        let target_path = root.join(trimmed);
-        if is_output(&target_path) {
+        let target_path = if trimmed == "." {
+            root.to_path_buf()
+        } else {
+            root.join(&trimmed)
+        };
+        let is_docs_dir = trimmed == docs_norm || target_path == templates;
+        if !is_docs_dir
+            && (crate::config::is_skippable_output_path(root, &target_path, output_rel.as_deref())
+                || (target_path.is_dir() && crate::builder::is_published_site(&target_path)))
+        {
             continue;
         }
         if target_path.is_file() {
@@ -367,19 +401,16 @@ pub fn collect_target_markdown_files(root: &Path, config: &ManualConfig) -> Vec<
                     .canonicalize()
                     .unwrap_or_else(|_| target_path.clone());
                 if visited_paths.insert(canon) {
-                    let rel = trimmed.replace('\\', "/");
-                    files.push((rel, target_path));
+                    files.push((trimmed, target_path));
                 }
             }
         } else if target_path.is_dir() {
-            let is_docs_dir = trimmed == config.docs || target_path == templates;
             for entry in WalkDir::new(&target_path)
                 .into_iter()
-                .filter_entry(|entry| !is_output(entry.path())
-                    && !(entry.file_type().is_dir() && crate::builder::is_published_site(entry.path()))
-                    && (config.docs != "." || entry.depth() == 0 || !entry.file_type().is_dir()
-                    || (!entry.file_name().to_string_lossy().starts_with('.')
-                        && !matches!(entry.file_name().to_str(), Some("node_modules" | "target" | "dist" | "__pycache__" | "venv")))))
+                .filter_entry(|entry| {
+                    entry.depth() == 0
+                        || crate::config::should_keep_walk_entry(root, entry, output_rel.as_deref())
+                })
                 .filter_map(|e| e.ok())
             {
                 if entry.file_type().is_file()
@@ -410,12 +441,26 @@ pub fn collect_target_markdown_files(root: &Path, config: &ManualConfig) -> Vec<
         }
     }
 
-    if templates.is_dir() && !config.targets.iter().any(|t| t == &config.docs) {
-        for entry in WalkDir::new(&templates).into_iter().filter_entry(|entry| {
-            !is_output(entry.path()) && !(entry.file_type().is_dir() && crate::builder::is_published_site(entry.path()))
-        }).filter_map(|e| e.ok()) {
+    if templates.is_dir()
+        && !config
+            .targets
+            .iter()
+            .any(|t| crate::config::normalize_rel_path(t) == docs_norm)
+    {
+        for entry in WalkDir::new(&templates)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || crate::config::should_keep_walk_entry(root, entry, output_rel.as_deref())
+            })
+            .filter_map(|e| e.ok())
+        {
             if entry.file_type().is_file()
-                && entry.path().extension().map_or(false, |ext| ext == "md")
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             {
                 let path = entry.path().to_path_buf();
                 let canon = path.canonicalize().unwrap_or_else(|_| path.clone());

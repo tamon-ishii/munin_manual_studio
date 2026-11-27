@@ -9,7 +9,7 @@ pub fn paths(root: &Path) -> Value {
 }
 
 pub fn save_paths(root: &Path, options: &Value) -> Result<Value, String> {
-    let _lock = workflow::resource_lock(root, ".munin/settings")?;
+    let _lock = workflow::resource_lock(root, "manual_setting.json")?;
     let current = paths(root);
     if options["expected"] != current {
         return Err("保存先設定が別の操作で変更されています。開き直してください。".into());
@@ -32,12 +32,7 @@ pub fn save_paths(root: &Path, options: &Value) -> Result<Value, String> {
         return Err("画像保存先とHTML出力先は重ならない場所にしてください。".into());
     }
     let cfg = config::read_config(root);
-    let brief_path = if cfg.docs == "." {
-        root.join(".munin/brief.md")
-    } else {
-        root.join("manual/brief.md")
-    };
-    let brief = fs::read_to_string(brief_path).unwrap_or_default();
+    let brief = config::read_brief(root).unwrap_or_default();
     let targets: Vec<_> = cfg
         .targets
         .iter()

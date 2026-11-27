@@ -12,14 +12,10 @@ export function isCompactDialog(dialog:HTMLDialogElement):boolean{
 /** Only content-heavy browser dialogs benefit from an in-page maximize control. */
 export function canExpandDialog(dialog:HTMLDialogElement):boolean{
   return !isCompactDialog(dialog)&&dialog.matches([
-    '[data-dialog-expandable]','#panel-settings','#panel-appearance','#panel-brief',
-    '#image-save-dialog','#draft-diff-dialog','#generation-review-dialog',
-    '#generation-input-dialog','#generation-history-dialog','#execution-history-dialog',
-    '#capture-expectations-dialog','#save-conflict-dialog','#proofreading-dialog',
-    '#selection-diff-dialog','#selection-ai-advice-dialog','#selection-ai-action-dialog',
-    '#reader-review-options','.image-comparison-dialog','#markdown-table-dialog',
-    '#generation-pages-dialog','#reader-review-results','[data-manuscript-search]',
-    '[data-manuscript-git]','[data-ai-image]','#template-creation-dialog','#asset-organizer-dialog',
+    '[data-dialog-expandable]','#panel-settings',
+    '#image-save-dialog','#save-conflict-dialog','#proofreading-dialog',
+    '#selection-diff-dialog','.image-comparison-dialog','#markdown-table-dialog',
+    '[data-manuscript-search]','#asset-organizer-dialog',
     '#terminal-handoff-dialog','#ai-notes-dialog','#external-change-tray-dialog','#ai-collab-hub-dialog','#glossary-batch-replace-dialog',
   ].join(','));
 }

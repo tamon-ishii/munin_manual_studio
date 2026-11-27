@@ -1,4 +1,4 @@
-import './style.css';
+import './dialogStyle.css';
 import {initializeTheme,applyTheme} from './theme';
 import {createWindowChannel} from './windowChannel';
 import {dialogFields,applyDialogFields,type DialogMessage,type DialogSnapshot,type DialogEvent} from './nativeDialogProtocol';
@@ -6,7 +6,7 @@ import {dialogFields,applyDialogFields,type DialogMessage,type DialogSnapshot,ty
 initializeTheme();
 const session=new URLSearchParams(location.search).get('session');
 if(session){
-  const channel=await createWindowChannel<DialogMessage>(`dialog-${session}`);
+  const channel=await createWindowChannel<DialogMessage>(`dialog-${session}`,'main');
   let root:HTMLDialogElement|null=null,composing=false,sequence=0,rendering=false;
   const emitEvent=(data:Omit<Extract<DialogMessage,{type:'event'}>,'sequence'>)=>channel.postMessage({...data,sequence:++sequence});
   /** Preserve control nodes, focus, selection and IME while updating the parent's live markup. */

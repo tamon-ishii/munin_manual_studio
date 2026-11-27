@@ -1,4 +1,5 @@
 import { confirmAction, featureDialog } from './imageDialogs';
+import { ThumbnailCache } from './thumbnailCache';
 import { uiIcon } from './uiIcons';
 import type { ResourceUsage } from './types';
 
@@ -123,24 +124,21 @@ export function openAssetOrganizerDialog(options: AssetOrganizerOptions): HTMLDi
   let version = 0;
   let renderGeneration = 0;
   const selectedUnused = new Set<string>();
-  const thumbnailCache = new Map<string, string>();
+  const thumbnailCache = new ThumbnailCache(256);
+  const thumbKey = (item: Pick<ProjectAssetItem, 'path' | 'bytes'>) => `${root}:${item.path}:${item.bytes ?? 0}`;
 
-  async function loadThumbnails(queue: Array<{ img: HTMLImageElement; path: string }>, gen: number, currentVersion: number): Promise<void> {
+  async function loadThumbnails(queue: Array<{ img: HTMLImageElement; item: ProjectAssetItem }>, gen: number, currentVersion: number): Promise<void> {
     let cursor = 0;
     const worker = async () => {
       while (cursor < queue.length) {
         if (!dialog.open || gen !== renderGeneration || currentVersion !== version || options.root() !== root) return;
-        const { img, path } = queue[cursor++];
-        const cached = thumbnailCache.get(path);
-        if (cached) {
-          img.src = cached;
-          img.hidden = false;
-          continue;
-        }
+        const { img, item } = queue[cursor++];
         try {
-          const src = await options.rpc('resources-thumbnail', { asset: path }, root);
+          const src = await thumbnailCache.load(
+            thumbKey(item),
+            () => options.rpc('resources-thumbnail', { asset: item.path }, root),
+          );
           if (!dialog.open || gen !== renderGeneration || currentVersion !== version || options.root() !== root) return;
-          thumbnailCache.set(path, src);
           img.src = src;
           img.hidden = false;
         } catch {
@@ -178,7 +176,7 @@ export function openAssetOrganizerDialog(options: AssetOrganizerOptions): HTMLDi
     const gen = ++renderGeneration;
     const currentVersion = version;
     list.replaceChildren();
-    const pendingThumbnails: Array<{ img: HTMLImageElement; path: string }> = [];
+    const pendingThumbnails: Array<{ img: HTMLImageElement; item: ProjectAssetItem }> = [];
 
     const filter = filterSelect.value;
     const sortBy = sortSelect.value;
@@ -242,13 +240,8 @@ export function openAssetOrganizerDialog(options: AssetOrganizerOptions): HTMLDi
         img.dataset.assetPath = item.path;
         img.width = 72;
         img.height = 48;
-        const cached = thumbnailCache.get(item.path);
-        if (cached) {
-          img.src = cached;
-        } else {
-          img.hidden = true;
-          pendingThumbnails.push({ img, path: item.path });
-        }
+        img.hidden = true;
+        pendingThumbnails.push({ img, item });
         thumbWrap.append(img);
       } else {
         const missingBadge = document.createElement('span');
@@ -357,7 +350,7 @@ export function openAssetOrganizerDialog(options: AssetOrganizerOptions): HTMLDi
 
   async function load(clearThumbnails = false): Promise<void> {
     const currentVersion = ++version;
-    if (clearThumbnails) thumbnailCache.clear();
+    if (clearThumbnails) thumbnailCache.retain([]);
     setBusy(true);
     feedback.textContent = '';
     feedback.classList.remove('is-error');
@@ -372,6 +365,7 @@ export function openAssetOrganizerDialog(options: AssetOrganizerOptions): HTMLDi
         if (aUnused !== bUnused) return aUnused - bUnused;
         return a.path.localeCompare(b.path);
       });
+      thumbnailCache.retain(items.filter(item => !item.missing).map(thumbKey));
     } catch (error) {
       if (!dialog.open || currentVersion !== version) return;
       feedback.textContent = `アセット一覧を読み込めませんでした: ${String(error)}`;

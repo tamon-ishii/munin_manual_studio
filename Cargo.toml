@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "crates/analysis-core",
     "crates/manual-core",
     "apps/manual-studio/src-tauri",
 ]

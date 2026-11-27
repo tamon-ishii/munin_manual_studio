@@ -361,20 +361,14 @@ fn collect_workspace_tree(root: &Path, config: &crate::config::ManualConfig) -> 
     let target_files = collect_target_markdown_files(root, config);
     let mut pages: Vec<String> = target_files.into_iter().map(|(rel, _)| rel).collect();
     pages.sort();
+    let output_rel = crate::config::skippable_output_rel(config);
     let project_entries: Vec<serde_json::Value> = WalkDir::new(root)
         .follow_links(false)
         .max_depth(8)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            entry.depth() == 0
-                || (!matches!(
-                    name.as_ref(),
-                    "node_modules" | "target" | "dist" | "__pycache__" | "venv"
-                ) && (!entry.file_type().is_dir()
-                    || !name.starts_with('.')
-                    || name == ".github"))
+            crate::config::should_keep_walk_entry(root, entry, output_rel.as_deref())
         })
         .filter_map(Result::ok)
         .filter(|entry| entry.depth() > 0)
@@ -402,8 +396,6 @@ fn workspace_state(root: &Path, legacy_previews: bool) -> Result<serde_json::Val
     let config = read_config(root);
     project_path(root, &config.docs)?;
     let output = project_path(root, &config.output)?;
-    let brief_path = root.join(&config.output).join("brief.md");
-    let legacy_brief = root.join("manual").join("brief.md");
     let (pages, project_entries) = collect_workspace_tree(root, &config);
     let first_page = if pages.contains(&"index.md".to_string()) {
         "index.md"
@@ -427,20 +419,12 @@ fn workspace_state(root: &Path, legacy_previews: bool) -> Result<serde_json::Val
         String::new()
     };
 
-    let internal_brief = root.join(".munin/brief.md");
-    let brief = if config.docs == "." && internal_brief.is_file() {
-        fs::read_to_string(&internal_brief).unwrap_or_else(|_| DEFAULT_BRIEF.to_string())
-    } else if brief_path.is_file() {
-        fs::read_to_string(&brief_path).unwrap_or_else(|_| DEFAULT_BRIEF.to_string())
-    } else if legacy_brief.is_file() {
-        fs::read_to_string(&legacy_brief).unwrap_or_else(|_| DEFAULT_BRIEF.to_string())
-    } else {
-        DEFAULT_BRIEF.to_string()
-    };
+    let brief = crate::config::read_brief(root).unwrap_or_else(|| DEFAULT_BRIEF.to_string());
 
     let has_cfg = has_config(root);
 
-    let image_link = Regex::new(r"!\[[^\]]*\]\((?P<path>[^)]+)\)").unwrap();
+    static IMAGE_LINK: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\((?P<path>[^)]+)\)").unwrap());
     let mut image_assets = HashMap::new();
     for (page, path) in if legacy_previews { collect_target_markdown_files(root, &config) } else { Vec::new() } {
         let Ok(content) = fs::read_to_string(&path) else {
@@ -452,7 +436,7 @@ fn workspace_state(root: &Path, legacy_previews: bool) -> Result<serde_json::Val
         for tag in tags {
             if let PageTag::Generated { task, body, .. } = tag {
                 if task.kind == "screenshot" {
-                    if let Some(asset) = image_link
+                    if let Some(asset) = IMAGE_LINK
                         .captures(&body)
                         .and_then(|found| found.name("path"))
                     {
@@ -589,5 +573,37 @@ mod state_read_tests {
         fs::write(root.join("published/index.html"), "<h1>Previously published</h1>").unwrap();
         assert_eq!(get_state(root).unwrap()["has_html"], true);
         assert_eq!(fs::read_to_string(root.join("published/index.html")).unwrap(), "<h1>Previously published</h1>");
+    }
+
+    #[test]
+    fn workspace_tree_excludes_output_hidden_and_vendor_dirs_and_reads_munin_brief() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/index.md"), "# Index\n").unwrap();
+        fs::write(
+            root.join("manual_setting.json"),
+            r#"{"docs":"docs","output":"published_out","targets":["docs"]}"#,
+        )
+        .unwrap();
+        for dir in [".git", ".munin", ".venv", ".github", "venv", "node_modules", "target", "__pycache__", "published_out"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("ignored.md"), "# Ignored\n").unwrap();
+        }
+        fs::write(root.join("published_out/brief.md"), "Wiped output brief").unwrap();
+        fs::write(root.join(".munin/brief.md"), "Persistent internal brief").unwrap();
+
+        let state = get_editor_state(root).unwrap();
+        assert_eq!(state["brief"], "Persistent internal brief");
+        let entries: Vec<&str> = state["project_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["path"].as_str())
+            .collect();
+        for hidden in [".git", ".munin", ".venv", ".github", "venv", "node_modules", "target", "__pycache__", "published_out"] {
+            assert!(!entries.iter().any(|p| *p == hidden || p.starts_with(&format!("{hidden}/"))), "{hidden}: {entries:?}");
+        }
+        assert!(entries.contains(&"docs/index.md"));
     }
 }

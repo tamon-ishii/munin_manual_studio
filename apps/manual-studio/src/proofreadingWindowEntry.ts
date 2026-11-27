@@ -1,4 +1,4 @@
-import './style.css';
+import './dialogStyle.css';
 import {reviewProofreading} from './proofreadingReview';
 import {createProofreadingChannel,type ProofreadingWindowData} from './proofreadingWindow';
 import {applyTheme,initializeTheme,isThemeId} from './theme';
@@ -7,7 +7,7 @@ initializeTheme();
 
 const session=new URLSearchParams(location.search).get('session');
 if(session){
-  const channel=await createProofreadingChannel(session);
+  const channel=await createProofreadingChannel(session,'main');
   let started=false,finished=false;
   channel.onmessage=event=>{
     if(event.data?.type==='theme'){

@@ -17,10 +17,8 @@ const MAX_SOURCE_FILES: usize = 600;
 const MAX_SOURCE_FILE_BYTES: usize = 256 * 1024;
 
 fn should_skip_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git" | ".munin" | "node_modules" | "target" | "dist" | "site" | "manual" | "__pycache__" | ".venv" | "ui-coverage-results" | "release"
-    )
+    crate::config::is_ignored_dir_name(name)
+        || matches!(name, "ui-coverage-results" | "release")
 }
 
 fn is_source_ext(path: &Path) -> bool {
@@ -57,15 +55,17 @@ fn build_source_index(root: &Path, source_dir: Option<&str>) -> Result<SourceInd
         return Err(format!("照合元フォルダーが見つかりません: {}", base.display()));
     }
 
+    let config = read_config(root);
+    let output_rel = crate::config::skippable_output_rel(&config);
     let mut files = Vec::new();
     for entry in WalkDir::new(&base)
         .into_iter()
         .filter_entry(|e| {
             !(e.depth() > 0
                 && e.file_type().is_dir()
-                && e.file_name()
-                    .to_str()
-                    .is_some_and(should_skip_dir))
+                && (e.file_name().to_str().is_some_and(should_skip_dir)
+                    || crate::config::is_skippable_output_path(root, e.path(), output_rel.as_deref())
+                    || crate::builder::is_published_site(e.path())))
         })
         .filter_map(Result::ok)
     {
@@ -150,16 +150,19 @@ struct ClaimCandidate {
 
 fn extract_claims(content: &str) -> Vec<ClaimCandidate> {
     let fences = get_code_block_ranges(content);
-    let comment_re = Regex::new(r"(?s)<!--.*?-->").unwrap();
+    static COMMENT_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
     let comment_ranges: Vec<std::ops::Range<usize>> =
-        comment_re.find_iter(content).map(|m| m.range()).collect();
+        COMMENT_RE.find_iter(content).map(|m| m.range()).collect();
 
-    let code_re = Regex::new(r"`([^`\n]{2,64})`").unwrap();
-    let ui_re = Regex::new(r"「([^「」\n]{2,36})」").unwrap();
+    static CODE_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"`([^`\n]{2,64})`").unwrap());
+    static UI_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"「([^「」\n]{2,36})」").unwrap());
     let mut claims = Vec::new();
     let mut seen = BTreeSet::new();
 
-    for cap in code_re.captures_iter(content) {
+    for cap in CODE_RE.captures_iter(content) {
         let Some(full) = cap.get(0) else { continue };
         let Some(inner) = cap.get(1) else { continue };
         let range = full.start()..full.end();
@@ -189,7 +192,7 @@ fn extract_claims(content: &str) -> Vec<ClaimCandidate> {
         });
     }
 
-    for cap in ui_re.captures_iter(content) {
+    for cap in UI_RE.captures_iter(content) {
         let Some(full) = cap.get(0) else { continue };
         let Some(inner) = cap.get(1) else { continue };
         let range = full.start()..full.end();

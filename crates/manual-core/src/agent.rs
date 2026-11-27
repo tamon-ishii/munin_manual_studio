@@ -155,14 +155,18 @@ pub fn log_progress(root: &Path, message: &str) {
 
 /// Log observable requests/results, never provider reasoning or raw CLI streams.
 pub(crate) fn log_exchange(root: &Path, kind: &str, message: &str, value: &Value) {
+    static BEARER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*").unwrap()
+    });
+    static SECRETS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)("?(?:api[_-]?key|authorization|password|access_token|refresh_token|secret)"?\s*[:=]\s*)(?:"[^"\n]*"|[^\s,}]+)"#).unwrap()
+    });
     let mut detail = value.as_str().map(str::to_owned).unwrap_or_else(|| serde_json::to_string_pretty(value).unwrap_or_default());
     REQUEST_API_KEY.with(|key| {
         if let Some(key) = key.borrow().as_ref().filter(|key| !key.is_empty()) {detail = detail.replace(key, "[REDACTED]");}
     });
-    let bearer = regex::Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*").unwrap();
-    detail = bearer.replace_all(&detail,"Bearer [REDACTED]").into_owned();
-    let secrets = regex::Regex::new(r#"(?i)("?(?:api[_-]?key|authorization|password|access_token|refresh_token|secret)"?\s*[:=]\s*)(?:"[^"\n]*"|[^\s,}]+)"#).unwrap();
-    detail = secrets.replace_all(&detail, "${1}\"[REDACTED]\"").into_owned();
+    detail = BEARER_RE.replace_all(&detail,"Bearer [REDACTED]").into_owned();
+    detail = SECRETS_RE.replace_all(&detail, "${1}\"[REDACTED]\"").into_owned();
     if detail.chars().count() > 32_000 {detail = detail.chars().take(32_000).collect::<String>() + "\n…（ログは32,000文字まで表示）";}
     let entry = json!({"time":chrono::Local::now().format("%H:%M:%S").to_string(),"message":message,"kind":kind,"detail":detail});
     append_event(&progress_log_path(root),&entry);
@@ -1744,9 +1748,11 @@ pub fn get_models(root: &Path, agent: &str) -> Result<Value, String> {
         }
 
         let out = String::from_utf8_lossy(&stdout_bytes);
-        let re = regex::Regex::new(r"^\s*([a-z][a-zA-Z0-9._-]*)\s+(.+)$").unwrap();
+        static MODEL_LINE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"^\s*([a-z][a-zA-Z0-9._-]*)\s+(.+)$").unwrap()
+        });
         for line in out.lines() {
-            if let Some(cap) = re.captures(line) {
+            if let Some(cap) = MODEL_LINE_RE.captures(line) {
                 let id = cap.get(1).unwrap().as_str();
                 let label = cap.get(2).unwrap().as_str().trim();
                 found.push(json!({

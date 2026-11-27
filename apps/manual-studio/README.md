@@ -1,6 +1,6 @@
 # Manual Studio
 
-ドキュメント生成専用のデスクトップアプリです。ModuleLoom本体を起動せず、Markdownの編集、撮影、シナリオ、原稿チェックを扱えます。
+ドキュメント作成・管理専用のデスクトップアプリです。単体でMarkdownの編集、画面撮影・注釈（MarkIts連携）、原稿作成支援、原稿チェック、HTML出力まで完結できます。
 
 ## 配布版
 
@@ -96,22 +96,20 @@ Linux CIではリリース用 `.deb` を作成して実際にインストール�
 
 ## 性能とキャッシュ
 
-撮影一覧は撤去し、原稿保存・プロジェクト読み込み時に撮影一覧やサムネイルを取得しません。編集のみ表示中は自動プレビューを保留します。MarkItsの完成画像を取り込んだ場合は原稿と画像プレビューを更新します。
+編集のみ表示中は自動プレビューを保留し、撮影リソースや画像整理のサムネイルはメモリおよびディスクキャッシュを再利用して不要な再デコードを抑えます。ファイルツリーが非表示のときやAIターミナル未接続時は不要なバックグラウンド走査をスキップします。
 
 ## 構成
 
 - `src/documentPersistence.ts`: 文書保存の直列化と、文書・プロジェクト切り替え後の古い保存結果の除外。
 - `src/editorHistory.ts`: DOMに依存しない編集履歴と選択位置。
-- `src/fileTree.ts`、`src/paneResizers.ts`: ファイルツリー描画とペイン操作。
-- `src/markitsImages.ts`: MarkItsの完成画像の取り込みと、プロジェクト切り替え後の応答の除外。
-- `src/imageDialogs.ts`: 画像挿入先と原稿操作で共有するダイアログ。
+- `src/fileTree.ts`、`src/windowLayout.tsx`: ファイルツリー描画とFlexLayoutペイン構成。
+- `src/captureResources.ts`、`src/assetOrganizer.ts`、`src/thumbnailCache.ts`: 撮影リソース一覧・画像整理・サムネイルキャッシュ管理。
+- `src/aiCollabHub.ts`: 原稿作成支援・原稿チェック・HTML出力（ナビゲーション・読者別出力）の各ダイアログ制御。
 - `src/manualTransport.ts`、`src/types.ts`: 通信応答の検証と共有データ型。
 - `src/main.ts`: 画面イベントと各モジュールの接続。文書・プロジェクト・一覧の読込世代を確認し、古い応答を画面へ反映しません。
-- `src-tauri/src/markits_bridge.rs`: MarkItsの起動と完成PNGの取り込み・編集。
-- `crates/manual-core`: 原稿、撮影、シナリオ、生成・公開、編集API。
-- `crates/analysis-core`: Python解析と依存図の共有エンジン。
-- `apps/manual-studio`: 専用UIとTauriホスト。
-- `crates/analysis-core`: Python解析と依存図の共有エンジン。
+- `src-tauri/src/markits_bridge.rs`: MarkItsの起動と撮影リソースの取り込み・再撮影・編集。
+- `crates/manual-core`: 原稿編集、撮影リソース、品質・事実確認、用語集、HTML出力（MkDocs / Zensical / 単一HTML）、MCPサーバーの共有コア。
+- `apps/manual-studio`: 専用UIとTauriデスクトップホスト。
 
 このStandalone projectには、ビルドに必要な共有クレートとMarkItsのソーススナップショットが含まれています。MarkItsの上流情報はルートの `UPSTREAM.md` にあります。
 
