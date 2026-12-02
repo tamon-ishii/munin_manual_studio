@@ -79,6 +79,7 @@ import {
 } from './aiCollabHub';
 import { copyTextToClipboard } from './clipboardText';
 import { createHtmlThemePicker, htmlThemeEquals, themeStyleLabel } from './htmlThemePicker';
+import { setupOutlineEditor, type OutlineEditorController } from './outlineEditor';
 
 import type { State, Document, HtmlThemeStyle } from "./types";
 
@@ -441,7 +442,7 @@ async function restoreManualStudioAfterCapture(force = false): Promise<void> {
 }
 async function rpc(action: string, options: Record<string, unknown> = {}, root = projectRoot): Promise<string> {
   const mergedOptions = { ...options };
-  const aiActions = new Set(["proofread-text", "fact-check", "manuscript-fact-check", "impact-analysis", "operation-draft-generate", "derivative-generate", "translation-diff-plan", "translation-apply"]);
+  const aiActions = new Set(["proofread-text", "fact-check", "manuscript-fact-check", "impact-analysis", "operation-draft-generate", "derivative-generate", "translation-diff-plan", "translation-apply", "outline-ai-suggest", "outline-generate-manuscript"]);
   if (aiActions.has(action) && mergedOptions.api_key === undefined) {
     mergedOptions.api_key = root === projectRoot ? readAiCredential(root, workspace?.config.endpoint_url || "") : "";
   }
@@ -1954,6 +1955,9 @@ async function refreshWorkspace(reloadPage = false, refreshResources = true): Pr
     }
   }
   if (refreshResources && root === projectRoot && version === workspaceRequestVersion) await markitsImages.refresh();
+  if (root === projectRoot && version === workspaceRequestVersion && layoutManager?.isPanelVisible("outline-editor")) {
+    await outlineEditor?.refresh();
+  }
 }
 
 let treeRefreshPending = false;
@@ -2664,6 +2668,8 @@ function updateEditorEmptyState(): void {
   setButtonDisabled(element<HTMLButtonElement>('target-application-open'), !projectRoot);
   const hubBtn = document.getElementById('workspace-ai-hub-open') as HTMLButtonElement | null;
   if (hubBtn) setButtonDisabled(hubBtn, !projectRoot);
+  const outlineEditorBtn = document.getElementById('outline-editor-open') as HTMLButtonElement | null;
+  if (outlineEditorBtn) setButtonDisabled(outlineEditorBtn, !projectRoot);
   updateTerminalHeaderIndicator();
 }
 element('empty-open-folder').addEventListener('click', () => element('open-existing-workspace').click());
@@ -4440,5 +4446,56 @@ const manuscriptToolOptions:ManuscriptToolsOptions={
 };
 const openManuscriptSearch=setupManuscriptSearch(manuscriptToolOptions);
 element('manuscript-search-open').addEventListener('click',openManuscriptSearch);
+let outlineEditor: OutlineEditorController | null = null;
+const outlinePanelEl = document.getElementById('panel-outline-editor');
+if (outlinePanelEl) {
+  const toDocsRelativePage = (rawPage: string): string => {
+    const target = rawPage.replace(/\\/g, '/').replace(/^\/+/, '');
+    const prefix = (workspace?.config.docs || 'docs').replace(/\\/g, '/').replace(/\/+$/, '');
+    return prefix && prefix !== '.' && target.startsWith(`${prefix}/`)
+      ? target.slice(prefix.length + 1)
+      : target;
+  };
+  outlineEditor = setupOutlineEditor(outlinePanelEl, {
+    rpc,
+    getProjectRoot: () => projectRoot,
+    getCurrentEditor: () =>
+      documentState && !activeImageTab
+        ? { page: toDocsRelativePage(documentState.page), content: editor.value, dirty }
+        : null,
+    openFolderDialog: () => element('open-existing-workspace').click(),
+    openAiSettings: () => {
+      selectSettingsCategory('text-ai');
+      chooseTab('settings');
+    },
+    openPageInEditor: async (relativePage) => {
+      const cleanPage = toDocsRelativePage(relativePage);
+      await openPage(cleanPage, false);
+      showDocumentView();
+      chooseTab('editor');
+      layoutManager?.focusPanel('editor');
+    },
+    applyAdoptedContentToOpenEditor: async (pageRel, nextContent, beforeContent) => {
+      if (!documentState || activeImageTab) return false;
+      if (toDocsRelativePage(documentState.page) !== toDocsRelativePage(pageRel)) return false;
+      showDocumentView();
+      chooseTab('editor');
+      layoutManager?.focusPanel('editor');
+      changeImageMarkdown(nextContent, beforeContent);
+      await saveFromEditor(false);
+      return true;
+    },
+    refreshWorkspace: () => refreshWorkspace(false, false),
+    reportStatus: (message, isError) => status(message, isError),
+  });
+  window.addEventListener('manual-studio-outline-editor-open', () => {
+    void outlineEditor?.refresh();
+  });
+  element('outline-editor-open')?.addEventListener('click', () => {
+    if (!projectRoot) return;
+    layoutManager?.focusPanel('outline-editor');
+    void outlineEditor?.refresh().then(() => outlineEditor?.focusFirstInput());
+  });
+}
 manuscriptOutline=setupManuscriptOutline(manuscriptToolOptions);
 manuscriptOutline.refresh();

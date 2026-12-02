@@ -16,7 +16,7 @@ export function canExpandDialog(dialog:HTMLDialogElement):boolean{
     '#image-save-dialog','#save-conflict-dialog','#proofreading-dialog',
     '#selection-diff-dialog','.image-comparison-dialog','#markdown-table-dialog',
     '[data-manuscript-search]','#asset-organizer-dialog',
-    '#terminal-handoff-dialog','#ai-notes-dialog','#external-change-tray-dialog','#ai-collab-hub-dialog','#glossary-batch-replace-dialog',
+    '#terminal-handoff-dialog','#ai-notes-dialog','#external-change-tray-dialog','#ai-collab-hub-dialog','#glossary-batch-replace-dialog','#outline-generation-review-dialog',
   ].join(','));
 }
 

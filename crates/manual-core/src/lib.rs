@@ -20,6 +20,7 @@ pub mod fact_check;
 pub mod glossary;
 pub mod impact_analyzer;
 pub mod operation_draft;
+pub mod outline_authoring;
 pub mod project_dashboard;
 mod gfm;
 mod manuscript_tools;
@@ -890,7 +891,93 @@ pub fn request(request: serde_json::Value) -> Result<String, String> {
     let id = || options["id"].as_str().ok_or("実行IDを指定してください。");
     let page = || options["page"].as_str().ok_or("原稿を指定してください。");
     if matches!(action,"execution-begin"|"execution-checkpoint"|"execution-finish"|"execution-resume"){return Err(format!("AIタグ機能は廃止されました: {action}"));}
+    let _early_api_key = agent::request_api_key(options["api_key"].as_str());
+    let early_timeout = options["json"]["limits"]["timeout_seconds"].as_u64();
+    if early_timeout.is_some_and(|seconds| !(5..=1800).contains(&seconds)) {
+        return Err("制限時間は5〜1800秒で指定してください。".into());
+    }
+    let _early_timeout_scope = agent::request_timeout(early_timeout);
     let workflow_result = match action {
+        "outline-read" => Some(outline_authoring::read_outline(project)),
+        "outline-save" => Some({
+            let doc: outline_authoring::OutlineDocument =
+                serde_json::from_value(options["outline"].clone())
+                    .map_err(|e| format!("アウトラインの形式が不正です: {e}"))?;
+            outline_authoring::save_outline(
+                project,
+                doc,
+                options["sync_nav"].as_bool().unwrap_or(false),
+            )
+        }),
+        "outline-import-existing" => Some(outline_authoring::import_existing_outline(project)),
+        "outline-template" => Some(outline_authoring::build_starter_template(
+            project,
+            options["topic"].as_str(),
+        )),
+        "outline-ai-suggest" => Some({
+            let current = if options["outline"].is_null() || options["outline"].is_boolean() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value::<outline_authoring::OutlineDocument>(
+                        options["outline"].clone(),
+                    )
+                    .map_err(|e| format!("アウトラインの形式が不正です: {e}"))?,
+                )
+            };
+            outline_authoring::suggest_outline(
+                project,
+                options["mode"].as_str().unwrap_or("full"),
+                options["prompt"].as_str(),
+                current,
+                options["target_id"].as_str(),
+            )
+        }),
+        "outline-generate-manuscript" => Some({
+            let current = if options["outline"].is_null() || options["outline"].is_boolean() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value::<outline_authoring::OutlineDocument>(
+                        options["outline"].clone(),
+                    )
+                    .map_err(|e| format!("アウトラインの形式が不正です: {e}"))?,
+                )
+            };
+            let editor_override = options["editor_page"]
+                .as_str()
+                .zip(options["editor_content"].as_str());
+            outline_authoring::generate_manuscript(
+                project,
+                current,
+                options["scope"].as_str().unwrap_or("all"),
+                options["target_id"].as_str(),
+                options["instruction"].as_str(),
+                options["use_ai"].as_bool().unwrap_or(true),
+                editor_override,
+            )
+        }),
+        "outline-apply-pages" => Some({
+            let pages: Vec<outline_authoring::ApplyGeneratedPageItem> =
+                serde_json::from_value(options["pages"].clone())
+                    .map_err(|e| format!("保存対象ページの形式が不正です: {e}"))?;
+            let outline_doc = if options["outline"].is_null() || options["outline"].is_boolean() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value::<outline_authoring::OutlineDocument>(
+                        options["outline"].clone(),
+                    )
+                    .map_err(|e| format!("アウトラインの形式が不正です: {e}"))?,
+                )
+            };
+            outline_authoring::apply_generated_pages(
+                project,
+                &pages,
+                outline_doc,
+                options["sync_nav"].as_bool().unwrap_or(false),
+            )
+        }),
         "execution-history" => Some(workflow::history(project, options["page"].as_str())),
         "execution-entry" => Some(
             workflow::load(project, id()?)

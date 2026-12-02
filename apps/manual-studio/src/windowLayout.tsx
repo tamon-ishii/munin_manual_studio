@@ -22,6 +22,7 @@ export const PANELS: PanelDef[] = [
   { id: "outline", name: "見出し一覧", elementId: "panel-outline" },
   { id: "capture-resources", name: "撮影リソース一覧", elementId: "panel-capture-resources" },
   { id: "editor", name: "原稿を編集", elementId: "panel-editor" },
+  { id: "outline-editor", name: "アウトライン", elementId: "panel-outline-editor" },
   { id: "terminal", name: "AIターミナル", elementId: "panel-terminal" },
 ];
 
@@ -107,6 +108,8 @@ const DomPanelHost: React.FC<{ elementId: string }> = ({ elementId }) => {
     container.appendChild(target);
     if (elementId === "panel-terminal") {
       window.dispatchEvent(new CustomEvent("manual-studio-terminal-open"));
+    } else if (elementId === "panel-outline-editor") {
+      window.dispatchEvent(new CustomEvent("manual-studio-outline-editor-open"));
     }
 
     return () => {
