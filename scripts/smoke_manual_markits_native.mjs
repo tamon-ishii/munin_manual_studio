@@ -143,8 +143,7 @@ try {
   const annotations = JSON.stringify({ canvas: { width: 640, height: 400 }, annotations: [{ type: 'rect', target: [30, 40, 120, 80], style: 'primary' }] });
   const uiElements = JSON.stringify([{ role: 'button', name: 'Fixture UI: 保存', x: 12, y: 16, width: 110, height: 32 }]);
   await writeFile(input, pngWithText([['markits:annotations', annotations], ['markits:ui_elements', uiElements]]));
-  await writeFile(path.join(tempRoot, 'manual_setting.json'), JSON.stringify({ docs: 'docs', output: 'manual', format: 'mkdocs', connection_type:'none', agent: 'codex', model: '', targets: ['docs', 'index.md'] }));
-  await writeFile(path.join(tempRoot, 'index.md'), '# native handoff smoke\n');
+  await writeFile(path.join(tempRoot, 'manual_setting.json'), JSON.stringify({ docs: 'docs', output: 'manual', format: 'mkdocs', connection_type:'none', agent: 'codex', model: '', targets: ['docs'] }));
   await writeFile(path.join(docs, 'index.md'), '# Native handoff fixture\n');
   const scenarioPath = path.join(tempRoot, 'handoff.json');
   const scenario = {
@@ -239,7 +238,8 @@ try {
     const beforeIds = new Set((await listWindows()).map(w=>String(w.id)));
     app = spawnTracked(markits,['--manual-studio-annotate','--manual-studio-input',sourceFile,'--manual-studio-output',outputFile,'--manual-studio-completion',completionFile],{stdio:'ignore'});
     const window = await waitForNewWindow(beforeIds);
-    const steps = [{expect_visible:operation},{press:operation},{press:'button[name*="編集終了"]'}];
+    const crop = 'button[name="✂️ クロップ"]';
+    const steps = [{expect_visible:crop},{press:crop},{press:operation},{press:'button[name="✓ 適用"]'},{press:'button[name*="編集終了"]'}];
     await writeFile(scenarioPath,JSON.stringify({version:1,platform:'desktop',window:`pid:${app.pid}:${window.title}`,steps}));
     await run(manualctl,['scenario-run','--root',tempRoot,'--input',scenarioPath]);
     for (;;) {
@@ -249,22 +249,23 @@ try {
     }
     return {file:outputFile,bytes:await readFile(outputFile)};
   }
-  const cropped = await editAgain(output,'cropped','button[name*="マークでクロップ"]');
+  const cropped = await editAgain(output,'cropped','button[name*="マーク枠"]');
   const cropChunks = pngTextChunks(cropped.bytes);
   assert.ok(cropChunks.has('markits:base_image'),'cropping persists the full base image');
   assert.ok(cropChunks.has('markits:crop_info'),'cropping persists coordinate offsets');
   assert.ok(cropped.bytes.readUInt32BE(16)<640,'native crop reduces the image width');
-  const expanded = await editAgain(cropped.file,'expanded','button[name*="クロップ解除"]');
+  const expanded = await editAgain(cropped.file,'expanded','button[name="リセット"]');
   assert.equal(expanded.bytes.readUInt32BE(16),640);
   assert.equal(expanded.bytes.readUInt32BE(20),400);
   const restoredScene = JSON.parse(pngTextChunks(expanded.bytes).get('markits:annotations'));
   assert.ok(restoredScene.annotations.some(mark=>mark.type==='rect'&&JSON.stringify(mark.target)==='[30,40,120,80]'),'expansion restores annotation coordinates');
   const candidate = await rpc('screenshots-register',{json:{id,source:original.data,render:expanded.bytes.toString('base64'),scene:restoredScene,adopt:false}});
   await rpc('screenshots-change',{id,json:{adopt:candidate.revision}});
-  const reference = await rpc('screenshots-reference',{id,page:'index.md'});
+  const page = 'docs/index.md';
+  const reference = await rpc('screenshots-reference',{id,page});
   assert.ok(reference,'reference is generated independently of AI');
-  const document = await rpc('editor-read',{page:'index.md'});
-  await rpc('editor-save',{page:'index.md',json:{content:'# Native screenshot\n\n'+reference,revision:document.revision}});
+  const document = await rpc('editor-read',{page});
+  await rpc('editor-save',{page,json:{content:'# Native screenshot\n\n'+reference,revision:document.revision}});
   assert.equal((await rpc('screenshots-list')).items[0].usage.length,1);
   assert.equal(createHash('sha256').update((await rpc('screenshots-image',{id,json:{original:true}})).data).digest('hex'),originalHash);
   const build = await run(manualctl,['build-mkdocs','--root',tempRoot]);

@@ -40,6 +40,10 @@ pub struct OutlineNode {
     pub page: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<String>,
     #[serde(default)]
     pub children: Vec<OutlineNode>,
 }
@@ -63,6 +67,7 @@ struct ResolvedPageTarget {
     page_rel: String,
     title: String,
     note: String,
+    assets: Vec<String>,
     children: Vec<OutlineNode>,
 }
 
@@ -190,6 +195,18 @@ fn sanitize_node(
         )?);
     }
 
+    let status = match node.status.trim() {
+        "todo" | "draft" | "review" | "done" => node.status.trim().to_string(),
+        _ => String::new(),
+    };
+    let mut seen_assets = BTreeSet::new();
+    let assets: Vec<String> = node
+        .assets
+        .into_iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty() && seen_assets.insert(a.clone()))
+        .collect();
+
     Ok(OutlineNode {
         id,
         title,
@@ -197,6 +214,8 @@ fn sanitize_node(
         kind,
         page,
         collapsed: node.collapsed,
+        status,
+        assets,
         children,
     })
 }
@@ -252,6 +271,33 @@ fn extract_first_h1(content: &str) -> Option<String> {
     None
 }
 
+fn extract_heading_positions(content: &str) -> Vec<Value> {
+    let fences = get_code_block_ranges(content);
+    let mut positions = Vec::new();
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let inside_fence = is_inside_ranges(&(offset..offset + line.len()), &fences);
+        if !inside_fence {
+            let line_no_eol = line.trim_end_matches(&['\r', '\n'][..]);
+            let trimmed = line_no_eol.trim();
+            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+            if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes) == Some(' ') {
+                let label = trimmed[hashes..].trim().trim_end_matches('#').trim();
+                if !label.is_empty() {
+                    positions.push(json!({
+                        "title": label,
+                        "level": hashes,
+                        "start": offset,
+                        "heading_end": offset + line_no_eol.len(),
+                    }));
+                }
+            }
+        }
+        offset += line.len();
+    }
+    positions
+}
+
 fn collect_page_states(root: &Path) -> BTreeMap<String, Value> {
     fn collect_headings(nodes: &[OutlineNode], titles: &mut Vec<String>) {
         for node in nodes {
@@ -277,6 +323,7 @@ fn collect_page_states(root: &Path) -> BTreeMap<String, Value> {
             let mut headings = Vec::new();
             let mut counter = 0;
             collect_headings(&parse_markdown_headings_into_tree(&clean, &mut counter), &mut headings);
+            let heading_positions = extract_heading_positions(&raw);
             states.insert(
                 rel,
                 json!({
@@ -284,6 +331,7 @@ fn collect_page_states(root: &Path) -> BTreeMap<String, Value> {
                     "char_count": clean.chars().count(),
                     "title": title,
                     "headings": headings,
+                    "heading_positions": heading_positions,
                 }),
             );
         }
@@ -497,6 +545,8 @@ fn parse_markdown_headings_into_tree(content: &str, counter: &mut usize) -> Vec<
             kind: "heading".to_string(),
             page: None,
             collapsed: false,
+            status: String::new(),
+            assets: Vec::new(),
             children: Vec::new(),
         };
         while let Some((top_level, _)) = stack.last() {
@@ -599,6 +649,8 @@ pub fn import_existing_outline(root: &Path) -> Result<Value, String> {
             kind: "page".to_string(),
             page: Some(rel.to_string()),
             collapsed: false,
+            status: String::new(),
+            assets: Vec::new(),
             children,
         })
     };
@@ -641,6 +693,8 @@ pub fn import_existing_outline(root: &Path) -> Result<Value, String> {
                 kind: "section".to_string(),
                 page: None,
                 collapsed: false,
+                status: String::new(),
+                assets: Vec::new(),
                 children: vec![page_node],
             });
         }
@@ -684,7 +738,67 @@ pub fn import_existing_outline(root: &Path) -> Result<Value, String> {
     }))
 }
 
-pub fn build_starter_template(root: &Path, topic: Option<&str>) -> Result<Value, String> {
+pub fn import_single_page_outline(root: &Path, page: &str) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("プロジェクトのフォルダーが見つかりません。".into());
+    }
+    let clean_rel = normalize_outline_page_path(root, page)?;
+    let config = read_config(root);
+    let clean_root = crate::platform::strip_windows_verbatim(root);
+    let docs_root = crate::platform::strip_windows_verbatim(&project_path(&clean_root, &config.docs)?);
+    let full_path = project_path(&docs_root, &clean_rel)?;
+    if !full_path.is_file() {
+        return Err(format!("指定された原稿ファイルが見つかりません: {clean_rel}"));
+    }
+    let raw = fs::read_to_string(&full_path)
+        .map_err(|e| format!("原稿を読み込めません ({clean_rel}): {e}"))?;
+    let clean = crate::legacy_ai::plain_markdown(&raw, None);
+    let title = extract_first_h1(&clean).unwrap_or_else(|| {
+        Path::new(&clean_rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&clean_rel)
+            .to_string()
+    });
+    let mut counter = 0usize;
+    let children = parse_markdown_headings_into_tree(&clean, &mut counter);
+    Ok(json!({
+        "page": clean_rel,
+        "title": title,
+        "children": children,
+        "page_states": collect_page_states(root),
+    }))
+}
+
+fn tpl_heading(id: &str, title: &str, note: &str) -> OutlineNode {
+    OutlineNode {
+        id: id.into(),
+        title: title.into(),
+        note: note.into(),
+        kind: "heading".into(),
+        page: None,
+        collapsed: false,
+        status: String::new(),
+        assets: Vec::new(),
+        children: Vec::new(),
+    }
+}
+
+fn tpl_page(id: &str, title: &str, note: &str, page: &str, children: Vec<OutlineNode>) -> OutlineNode {
+    OutlineNode {
+        id: id.into(),
+        title: title.into(),
+        note: note.into(),
+        kind: "page".into(),
+        page: Some(page.into()),
+        collapsed: false,
+        status: "todo".into(),
+        assets: Vec::new(),
+        children,
+    }
+}
+
+pub fn build_starter_template(root: &Path, topic: Option<&str>, preset: Option<&str>) -> Result<Value, String> {
     let config = read_config(root);
     let subject = topic
         .map(str::trim)
@@ -695,126 +809,100 @@ pub fn build_starter_template(root: &Path, topic: Option<&str>) -> Result<Value,
         })
         .unwrap_or("製品・アプリケーション");
 
+    let (title, nodes) = match preset.unwrap_or("standard").trim() {
+        "procedure" => (
+            format!("{subject} 業務・操作手順書"),
+            vec![
+                tpl_page("node-1", "概要と対象業務", &format!("{subject}を用いた業務の目的・対象者・全体フロー"), "index.md", vec![
+                    tpl_heading("node-2", "この手順書の対象範囲", "対象業務、想定読者、前提となる権限"),
+                    tpl_heading("node-3", "業務フロー全体像", "開始から完了までのステップ一覧"),
+                ]),
+                tpl_page("node-4", "事前準備と確認事項", "作業開始前に必要な環境・データ・ログイン確認", "preparation.md", vec![
+                    tpl_heading("node-5", "必要な環境・アカウント", "対応ブラウザ、アクセス権限、準備ファイル"),
+                    tpl_heading("node-6", "作業前チェックリスト", "開始前に確認すべき項目"),
+                ]),
+                tpl_page("node-7", "日常の操作手順", "定常業務の具体的な操作ステップ", "operations.md", vec![
+                    tpl_heading("node-8", "基本タスクの実行", "画面操作の番号付きステップと期待結果"),
+                    tpl_heading("node-9", "保存・出力・承認フロー", "成果物の確認と引き継ぎ方法"),
+                ]),
+                tpl_page("node-10", "例外処理・エラー対応", "想定外の状況やエラー発生時の復旧手順", "exceptions.md", vec![
+                    tpl_heading("node-11", "よくあるエラーと対処", "エラーメッセージ別の原因と復旧手順"),
+                    tpl_heading("node-12", "エスカレーション窓口", "解決しない場合の連絡先と共有情報"),
+                ]),
+            ],
+        ),
+        "admin" => (
+            format!("{subject} 管理者・運用ガイド"),
+            vec![
+                tpl_page("node-1", "システム構成と動作要件", &format!("{subject}のアーキテクチャと導入要件"), "index.md", vec![
+                    tpl_heading("node-2", "システム構成図", "サーバー・クライアント・外部連携の構成"),
+                    tpl_heading("node-3", "推奨スペックとネットワーク要件", "OS、メモリ、ポート、プロキシ設定"),
+                ]),
+                tpl_page("node-4", "インストールと初期構築", "環境構築から疎通確認までの手順", "setup.md", vec![
+                    tpl_heading("node-5", "インストール手順", "パッケージ導入と設定ファイルの配置"),
+                    tpl_heading("node-6", "初期設定と動作確認", "起動確認と疎通テスト手順"),
+                ]),
+                tpl_page("node-7", "ユーザー・権限・セキュリティ管理", "アカウント管理とアクセス制御", "security.md", vec![
+                    tpl_heading("node-8", "ロールと権限設計", "管理者・一般ユーザー等の権限一覧"),
+                    tpl_heading("node-9", "認証・監査ログ設定", "SSOやログ出力・保管ポリシー"),
+                ]),
+                tpl_page("node-10", "バックアップと保守運用", "定期メンテナンス、アップデート、障害復旧", "maintenance.md", vec![
+                    tpl_heading("node-11", "バックアップとリストア", "対象データ、頻度、復元手順"),
+                    tpl_heading("node-12", "バージョンアップと障害対応", "更新手順と切り戻し方法"),
+                ]),
+            ],
+        ),
+        "faq" => (
+            format!("{subject} FAQ・リファレンス集"),
+            vec![
+                tpl_page("node-1", "クイックリファレンス", &format!("{subject}の主要画面・用語・ショートカット早見表"), "index.md", vec![
+                    tpl_heading("node-2", "画面・機能一覧", "各機能の役割と詳細ページへのリンク"),
+                    tpl_heading("node-3", "キーボードショートカット・用語集", "よく使う操作と専門用語の解説"),
+                ]),
+                tpl_page("node-4", "よくある質問（FAQ）", "導入・操作・ライセンス等に関するQ&A", "faq.md", vec![
+                    tpl_heading("node-5", "導入・設定に関する質問", "環境移行や設定変更の疑問"),
+                    tpl_heading("node-6", "日常操作に関する質問", "データ編集・共有・出力の疑問"),
+                ]),
+                tpl_page("node-7", "設定項目リファレンス", "各設定値の意味とデフォルト値の一覧", "settings-reference.md", vec![
+                    tpl_heading("node-8", "基本設定項目", "一般・表示・通知などの設定一覧"),
+                    tpl_heading("node-9", "詳細・連携設定", "外部サービスや高度なオプション"),
+                ]),
+                tpl_page("node-10", "エラーコード・トラブルシューティング", "症状・エラーコード別の原因と対処", "troubleshooting.md", vec![
+                    tpl_heading("node-11", "エラーメッセージ一覧", "代表的なエラーの原因と対処法"),
+                    tpl_heading("node-12", "ログ取得と問い合わせ手順", "サポートへ報告する際に添付する情報"),
+                ]),
+            ],
+        ),
+        _ => (
+            format!("{subject} 利用マニュアル"),
+            vec![
+                tpl_page("node-1", "はじめに・全体像", &format!("{subject}の目的、対象読者、全体の流れを簡潔に案内する"), "index.md", vec![
+                    tpl_heading("node-2", "概要と主な特徴", "解決できる課題と主要な機能一覧"),
+                    tpl_heading("node-3", "基本ワークフロー", "導入から日常利用までの流れを図解またはステップで示す"),
+                ]),
+                tpl_page("node-4", "導入とクイックスタート", "初めて使う人が最初の操作を完了するまでの手順", "getting-started.md", vec![
+                    tpl_heading("node-5", "前提条件・準備", "動作環境、必要な権限やインストール手順"),
+                    tpl_heading("node-6", "最初の基本操作", "起動から最初の成果確認までの番号付きステップ"),
+                ]),
+                tpl_page("node-7", "主要機能の使い方", "日常業務で使う中心機能をタスク別に解説する", "guide.md", vec![
+                    tpl_heading("node-8", "画面構成と各部の名称", "メイン画面のエリアごとの役割"),
+                    tpl_heading("node-9", "基本タスクの手順", "作成・編集・保存・出力の一連の操作"),
+                ]),
+                tpl_page("node-10", "困ったときは（FAQ・トラブルシューティング）", "よくあるエラーと原因・対処方法", "troubleshooting.md", vec![
+                    tpl_heading("node-11", "よくある質問", "設定変更やデータの扱いに関する疑問"),
+                    tpl_heading("node-12", "エラー発生時の確認ポイント", "症状別の確認手順と復旧方法"),
+                ]),
+            ],
+        ),
+    };
+
     let doc = sanitize_document(
         root,
         OutlineDocument {
             version: 1,
-            title: format!("{subject} 利用マニュアル"),
+            title,
             updated_at: utc_now(),
-            nodes: vec![
-                OutlineNode {
-                    id: "node-1".into(),
-                    title: "はじめに・全体像".into(),
-                    note: format!("{subject}の目的、対象読者、全体の流れを簡潔に案内する"),
-                    kind: "page".into(),
-                    page: Some("index.md".into()),
-                    collapsed: false,
-                    children: vec![
-                        OutlineNode {
-                            id: "node-2".into(),
-                            title: "概要と主な特徴".into(),
-                            note: "解決できる課題と主要な機能一覧".into(),
-                            kind: "heading".into(),
-                            page: None,
-                            collapsed: false,
-                            children: Vec::new(),
-                        },
-                        OutlineNode {
-                            id: "node-3".into(),
-                            title: "基本ワークフロー".into(),
-                            note: "導入から日常利用までの流れを図解またはステップで示す".into(),
-                            kind: "heading".into(),
-                            page: None,
-                            collapsed: false,
-                            children: Vec::new(),
-                        },
-                    ],
-                },
-                OutlineNode {
-                    id: "node-4".into(),
-                    title: "導入とクイックスタート".into(),
-                    note: "初めて使う人が最初の操作を完了するまでの手順".into(),
-                    kind: "page".into(),
-                    page: Some("getting-started.md".into()),
-                    collapsed: false,
-                    children: vec![
-                        OutlineNode {
-                            id: "node-5".into(),
-                            title: "前提条件・準備".into(),
-                            note: "動作環境、必要な権限やインストール手順".into(),
-                            kind: "heading".into(),
-                            page: None,
-                            collapsed: false,
-                            children: Vec::new(),
-                        },
-                        OutlineNode {
-                            id: "node-6".into(),
-                            title: "最初の基本操作".into(),
-                            note: "起動から最初の成果確認までの番号付きステップ".into(),
-                            kind: "heading".into(),
-                            page: None,
-                            collapsed: false,
-                            children: Vec::new(),
-                        },
-                    ],
-                },
-                OutlineNode {
-                    id: "node-7".into(),
-                    title: "主要機能の使い方".into(),
-                    note: "日常業務で使う中心機能をタスク別に解説する".into(),
-                    kind: "page".into(),
-                    page: Some("guide.md".into()),
-                    collapsed: false,
-                    children: vec![
-                        OutlineNode {
-                            id: "node-8".into(),
-                            title: "画面構成と各部の名称".into(),
-                            note: "メイン画面のエリアごとの役割".into(),
-                            kind: "heading".into(),
-                            page: None,
-                            collapsed: false,
-                            children: Vec::new(),
-                        },
-                        OutlineNode {
-                            id: "node-9".into(),
-                            title: "基本タスクの手順".into(),
-                            note: "作成・編集・保存・出力の一連の操作".into(),
-                            kind: "heading".into(),
-                            page: None,
-                            collapsed: false,
-                            children: Vec::new(),
-                        },
-                    ],
-                },
-                OutlineNode {
-                    id: "node-10".into(),
-                    title: "困ったときは（FAQ・トラブルシューティング）".into(),
-                    note: "よくあるエラーと原因・対処方法".into(),
-                    kind: "page".into(),
-                    page: Some("troubleshooting.md".into()),
-                    collapsed: false,
-                    children: vec![
-                        OutlineNode {
-                            id: "node-11".into(),
-                            title: "よくある質問".into(),
-                            note: "設定変更やデータの扱いに関する疑問".into(),
-                            kind: "heading".into(),
-                            page: None,
-                            collapsed: false,
-                            children: Vec::new(),
-                        },
-                        OutlineNode {
-                            id: "node-12".into(),
-                            title: "エラー発生時の確認ポイント".into(),
-                            note: "症状別の確認手順と復旧方法".into(),
-                            kind: "heading".into(),
-                            page: None,
-                            collapsed: false,
-                            children: Vec::new(),
-                        },
-                    ],
-                },
-            ],
+            nodes,
         },
     )?;
 
@@ -846,6 +934,184 @@ fn find_node_by_id<'a>(nodes: &'a [OutlineNode], id: &str) -> Option<&'a Outline
     None
 }
 
+pub fn collect_outline_context(root: &Path, query: Option<&str>) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("プロジェクトのフォルダーが見つかりません。".into());
+    }
+    let config = read_config(root);
+    let brief = crate::config::read_brief(root).unwrap_or_default();
+    let app_context = crate::context::build_application_context(root);
+    let glossary_hint = crate::glossary::prompt_section(root, query.unwrap_or(""));
+    let current = read_outline(root)?;
+    Ok(json!({
+        "site_name": config.mkdocs.site_name,
+        "docs_dir": config.docs,
+        "brief": brief,
+        "application_context": app_context.prompt_summary,
+        "glossary": glossary_hint,
+        "current_outline": current["outline"],
+        "existing_page_count": current["existing_page_count"],
+        "page_states": current["page_states"],
+    }))
+}
+
+pub fn save_outline_from_mcp(
+    root: &Path,
+    title: &str,
+    raw_nodes: &[Value],
+    sync_nav: bool,
+) -> Result<Value, String> {
+    if raw_nodes.is_empty() {
+        return Err("nodes には1件以上の項目を指定してください。".into());
+    }
+    let mut converted: Vec<OutlineNode> = raw_nodes
+        .iter()
+        .map(|n| convert_ai_node(n, false))
+        .collect();
+    ensure_default_pages_on_top_nodes(root, &mut converted)?;
+    let doc = OutlineDocument {
+        version: 1,
+        title: title.to_string(),
+        updated_at: utc_now(),
+        nodes: converted,
+    };
+    save_outline(root, doc, sync_nav)
+}
+
+pub fn add_children_from_mcp(
+    root: &Path,
+    target_id: &str,
+    raw_children: &[Value],
+) -> Result<Value, String> {
+    if raw_children.is_empty() {
+        return Err("children には1件以上の項目を指定してください。".into());
+    }
+    let loaded = read_outline(root)?;
+    let mut doc: OutlineDocument = serde_json::from_value(loaded["outline"].clone())
+        .map_err(|e| format!("アウトラインを読み込めません: {e}"))?;
+    let target_inside_page = {
+        let target = find_node_by_id(&doc.nodes, target_id)
+            .ok_or("指定された target_id のアウトライン項目が見つかりません。")?;
+        target.kind == "page" || target.page.is_some() || target.kind == "heading"
+    };
+    let mut seen = BTreeSet::new();
+    collect_existing_ids(&doc.nodes, &mut seen);
+    let mut counter = seen.len() + 1;
+    let mut children = Vec::with_capacity(raw_children.len());
+    for item in raw_children {
+        let converted = convert_ai_node(item, target_inside_page);
+        children.push(sanitize_node(
+            root,
+            converted,
+            &mut seen,
+            &mut counter,
+            target_inside_page,
+        )?);
+    }
+
+    fn push_into(nodes: &mut [OutlineNode], tid: &str, additions: &[OutlineNode]) -> bool {
+        for node in nodes.iter_mut() {
+            if node.id == tid {
+                node.collapsed = false;
+                node.children.extend(additions.iter().cloned());
+                return true;
+            }
+            if push_into(&mut node.children, tid, additions) {
+                return true;
+            }
+        }
+        false
+    }
+
+    if !push_into(&mut doc.nodes, target_id, &children) {
+        return Err("指定された target_id のアウトライン項目が見つかりません。".into());
+    }
+    let saved = save_outline(root, doc, false)?;
+    Ok(json!({
+        "added_count": children.len(),
+        "target_id": target_id,
+        "children": children,
+        "outline": saved["outline"],
+    }))
+}
+
+pub fn propose_draft_to_file(
+    root: &Path,
+    draft_path: &Path,
+    title: &str,
+    raw_nodes: &[Value],
+) -> Result<Value, String> {
+    if raw_nodes.is_empty() {
+        return Err("nodes には1件以上の項目を指定してください。".into());
+    }
+    let mut converted: Vec<OutlineNode> = raw_nodes
+        .iter()
+        .map(|n| convert_ai_node(n, false))
+        .collect();
+    ensure_default_pages_on_top_nodes(root, &mut converted)?;
+    let doc = sanitize_document(
+        root,
+        OutlineDocument {
+            version: 1,
+            title: title.to_string(),
+            updated_at: utc_now(),
+            nodes: converted,
+        },
+    )?;
+    let payload = json!({
+        "mode": "full",
+        "outline": doc,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    fs::write(draft_path, bytes)
+        .map_err(|e| format!("ドラフトファイルの書き出しに失敗しました: {e}"))?;
+    let page_count = collect_resolved_pages(&doc).len();
+    Ok(json!({
+        "accepted": true,
+        "title": doc.title,
+        "page_count": page_count,
+        "top_node_count": doc.nodes.len(),
+    }))
+}
+
+pub fn propose_children_to_file(
+    root: &Path,
+    draft_path: &Path,
+    target_id: &str,
+    raw_children: &[Value],
+    inside_page: bool,
+) -> Result<Value, String> {
+    if raw_children.is_empty() {
+        return Err("children には1件以上の項目を指定してください。".into());
+    }
+    let mut seen = BTreeSet::new();
+    let mut counter = 1usize;
+    let mut children = Vec::with_capacity(raw_children.len());
+    for item in raw_children {
+        let converted = convert_ai_node(item, inside_page);
+        children.push(sanitize_node(
+            root,
+            converted,
+            &mut seen,
+            &mut counter,
+            inside_page,
+        )?);
+    }
+    let payload = json!({
+        "mode": "expand",
+        "target_id": target_id,
+        "children": children,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    fs::write(draft_path, bytes)
+        .map_err(|e| format!("展開ドラフトの書き出しに失敗しました: {e}"))?;
+    Ok(json!({
+        "accepted": true,
+        "target_id": target_id,
+        "child_count": children.len(),
+    }))
+}
+
 fn ai_outline_item_schema(depth: usize) -> Value {
     if depth == 0 {
         json!({
@@ -855,7 +1121,7 @@ fn ai_outline_item_schema(depth: usize) -> Value {
                 "note": { "type": "string" },
                 "kind": { "type": "string", "enum": ["heading", "point"] }
             },
-            "required": ["title", "note", "kind"],
+            "required": ["title"],
             "additionalProperties": false
         })
     } else {
@@ -871,7 +1137,7 @@ fn ai_outline_item_schema(depth: usize) -> Value {
                     "items": ai_outline_item_schema(depth - 1)
                 }
             },
-            "required": ["title", "note", "kind", "page", "children"],
+            "required": ["title"],
             "additionalProperties": false
         })
     }
@@ -912,6 +1178,8 @@ fn convert_ai_node(raw: &Value, inside_page: bool) -> OutlineNode {
         kind,
         page,
         collapsed: false,
+        status: String::new(),
+        assets: Vec::new(),
         children,
     }
 }
@@ -925,6 +1193,18 @@ pub fn suggest_outline(
 ) -> Result<Value, String> {
     let config = read_config(root);
     ensure_ai_configured(&config)?;
+    crate::agent::clear_progress(root);
+    if config.connection_type == "cli" && matches!(config.agent.as_str(), "codex" | "claude") {
+        return suggest_outline_via_mcp(
+            root,
+            mode,
+            prompt_instruction,
+            current_outline,
+            target_id,
+            &config.agent,
+            &config.model,
+        );
+    }
     suggest_outline_with(
         root,
         mode,
@@ -935,6 +1215,100 @@ pub fn suggest_outline(
             crate::agent::traced_candidate(root, prompt, schema, &config.agent, &config.model)
         },
     )
+}
+
+fn suggest_outline_via_mcp(
+    root: &Path,
+    mode: &str,
+    prompt_instruction: Option<&str>,
+    current_outline: Option<OutlineDocument>,
+    target_id: Option<&str>,
+    agent: &str,
+    model: &str,
+) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("プロジェクトのフォルダーが見つかりません。".into());
+    }
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let draft_path = tmp.path().join("outline-draft.json");
+    let user_instruction = prompt_instruction.unwrap_or("").trim();
+
+    let prompt = match mode {
+        "full" => {
+            crate::agent::log_progress(
+                root,
+                "MCPツール経由でプロジェクト情報を確認し、アウトライン構成案を作成しています…",
+            );
+            format!(
+                "You are an expert Japanese technical writer designing a structured manual outline for Munin Manual Studio.\n\
+                 Use the connected `munin-studio` MCP server tools to complete this task:\n\
+                 1. Call `outline-context` (with query `{user_instruction}`) to inspect the project's brief, application context, glossary, and existing pages.\n\
+                 2. Design a logical, task-oriented Japanese manual outline (3 to 7 pages, starting with `index.md`, using `kind: \"page\"` or `kind: \"section\"` at the top level and `heading`/`point` children inside each page, with concise writing notes in `note`).\n\
+                 3. Call `outline-propose-draft` with `title` and `nodes` to submit the draft.\n\
+                 Rules:\n\
+                 - You MUST call `outline-propose-draft` before finishing.\n\
+                 - Do NOT invent nonexistent UI names or features; ground the outline in `outline-context` and the user request.\n\
+                 - Do NOT edit any files directly.\n\
+                 User request: {}",
+                if user_instruction.is_empty() {
+                    "（特になし。プロジェクト内容に最適な標準マニュアル構成を提案してください）"
+                } else {
+                    user_instruction
+                }
+            )
+        }
+        "expand" => {
+            let doc = current_outline.ok_or("展開元のアウトラインデータが必要です。")?;
+            let tid = target_id.ok_or("展開する対象の項目を選んでください。")?;
+            let target = find_node_by_id(&doc.nodes, tid)
+                .ok_or("指定されたアウトライン項目が見つかりません。")?;
+            let inside_page =
+                target.kind == "page" || target.page.is_some() || target.kind == "heading";
+            crate::agent::log_progress(
+                root,
+                &format!("MCPツール経由で「{}」の子項目・要点を展開しています…", target.title),
+            );
+            format!(
+                "You are expanding a single node in a Japanese technical manual outline using the `munin-studio` MCP server.\n\
+                 1. Call `outline-context` to check project context and glossary.\n\
+                 2. Propose 3 to 6 concrete child items (`heading` or `point`) under the target node without repeating existing children.\n\
+                 3. Call `outline-propose-children` with `target_id`: \"{tid}\", `inside_page`: {inside_page}, and `children`.\n\
+                 Rules:\n\
+                 - You MUST call `outline-propose-children` before finishing.\n\
+                 - Do NOT edit any files directly.\n\
+                 Target node JSON: {}\n\
+                 Additional instruction: {}",
+                json!({
+                    "manual_title": doc.title,
+                    "target_node": target,
+                }),
+                if user_instruction.is_empty() {
+                    "（なし）"
+                } else {
+                    user_instruction
+                }
+            )
+        }
+        other => return Err(format!("未対応のアウトラインAIモードです: {other}")),
+    };
+
+    let _stdout = crate::agent::run_mcp_outline_agent(root, &prompt, agent, model, &draft_path)?;
+    if !draft_path.is_file() {
+        return Err(
+            "AIエージェントがMCPツール（outline-propose-draft / outline-propose-children）を呼び出さずに終了しました。もう一度お試しください。"
+                .into(),
+        );
+    }
+    let raw = fs::read_to_string(&draft_path)
+        .map_err(|e| format!("MCP経由で作成されたアウトライン案を読み込めません: {e}"))?;
+    let mut draft: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("MCP経由のアウトライン案の形式が不正です: {e}"))?;
+    if mode == "full" {
+        if let Some(obj) = draft.as_object_mut() {
+            obj.insert("page_states".into(), json!(collect_page_states(root)));
+        }
+    }
+    Ok(draft)
 }
 
 fn suggest_outline_with(
@@ -1190,6 +1564,7 @@ fn collect_resolved_pages(doc: &OutlineDocument) -> Vec<ResolvedPageTarget> {
                     page_rel,
                     title: node.title.clone(),
                     note: node.note.clone(),
+                    assets: node.assets.clone(),
                     children: node.children.clone(),
                 });
             } else {
@@ -1218,6 +1593,7 @@ fn collect_resolved_pages(doc: &OutlineDocument) -> Vec<ResolvedPageTarget> {
                 doc.title.clone()
             },
             note: String::new(),
+            assets: Vec::new(),
             children: doc.nodes.clone(),
         });
     }
@@ -1251,6 +1627,138 @@ fn relative_page_link(from_page: &str, to_page: &str) -> String {
     }
 }
 
+pub fn review_outline(
+    root: &Path,
+    current_outline: Option<OutlineDocument>,
+) -> Result<Value, String> {
+    let config = read_config(root);
+    ensure_ai_configured(&config)?;
+    crate::agent::clear_progress(root);
+    review_outline_with(root, current_outline, &mut |prompt, schema| {
+        crate::agent::traced_candidate(root, prompt, schema, &config.agent, &config.model)
+    })
+}
+
+fn review_outline_with(
+    root: &Path,
+    current_outline: Option<OutlineDocument>,
+    call_ai: &mut dyn FnMut(&str, &Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("プロジェクトのフォルダーが見つかりません。".into());
+    }
+    let doc = match current_outline {
+        Some(raw) => sanitize_document(root, raw)?,
+        None => {
+            let loaded = read_outline(root)?;
+            serde_json::from_value::<OutlineDocument>(loaded["outline"].clone())
+                .map_err(|e| format!("アウトラインを読み込めません: {e}"))?
+        }
+    };
+    if doc.nodes.is_empty() {
+        return Err("レビュー対象のアウトライン項目がありません。先に項目を追加してください。".into());
+    }
+    let brief = crate::config::read_brief(root).unwrap_or_default();
+    let app_context = crate::context::build_application_context(root);
+    crate::agent::log_progress(root, "アウトライン全体の構成・抜け漏れ・重複をAIで診断しています…");
+
+    let prompt = format!(
+        "You are an expert Japanese technical documentation architect reviewing a manual outline.\n\
+         Analyze the entire outline for reader flow, missing prerequisites or topics, duplicate/overlapping headings, and structural improvements.\n\
+         Respond in clear, actionable Japanese. Do NOT invent product features outside the provided context.\n\
+         Input JSON: {}",
+        json!({
+            "outline": doc,
+            "brief": brief,
+            "application_context": app_context.prompt_summary,
+        })
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "summary": { "type": "string" },
+            "strengths": { "type": "array", "items": { "type": "string" } },
+            "gaps": { "type": "array", "items": { "type": "string" } },
+            "duplicates": { "type": "array", "items": { "type": "string" } },
+            "flow_suggestions": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["summary", "strengths", "gaps", "duplicates", "flow_suggestions"],
+        "additionalProperties": false
+    });
+    let answer = call_ai(&prompt, &schema)?;
+    Ok(json!({
+        "summary": answer["summary"].as_str().unwrap_or("").trim(),
+        "strengths": answer["strengths"].as_array().cloned().unwrap_or_default(),
+        "gaps": answer["gaps"].as_array().cloned().unwrap_or_default(),
+        "duplicates": answer["duplicates"].as_array().cloned().unwrap_or_default(),
+        "flow_suggestions": answer["flow_suggestions"].as_array().cloned().unwrap_or_default(),
+    }))
+}
+
+fn is_image_asset_path(entry: &str) -> bool {
+    let lower = entry.trim().to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".svg")
+}
+
+fn collect_node_assets(node: &OutlineNode, from_page: &str, out: &mut Vec<Value>) {
+    for asset in &node.assets {
+        let trimmed = asset.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_image_asset_path(trimmed) {
+            out.push(json!({
+                "node_title": node.title,
+                "kind": "existing_image",
+                "href": relative_page_link(from_page, trimmed),
+                "raw": trimmed,
+            }));
+        } else {
+            out.push(json!({
+                "node_title": node.title,
+                "kind": "planned_screenshot",
+                "description": trimmed,
+            }));
+        }
+    }
+    for child in &node.children {
+        collect_node_assets(child, from_page, out);
+    }
+}
+
+fn collect_target_assets(target: &ResolvedPageTarget) -> Vec<Value> {
+    let mut out = Vec::new();
+    for asset in &target.assets {
+        let trimmed = asset.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_image_asset_path(trimmed) {
+            out.push(json!({
+                "node_title": target.title,
+                "kind": "existing_image",
+                "href": relative_page_link(&target.page_rel, trimmed),
+                "raw": trimmed,
+            }));
+        } else {
+            out.push(json!({
+                "node_title": target.title,
+                "kind": "planned_screenshot",
+                "description": trimmed,
+            }));
+        }
+    }
+    for child in &target.children {
+        collect_node_assets(child, &target.page_rel, &mut out);
+    }
+    out
+}
+
 fn render_deterministic_children(nodes: &[OutlineNode], heading_level: usize, out: &mut String) {
     for node in nodes {
         if node.kind == "point" {
@@ -1277,6 +1785,17 @@ fn render_deterministic_children(nodes: &[OutlineNode], heading_level: usize, ou
             if !node.note.is_empty() {
                 for line in node.note.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     out.push_str(&format!("{line}\n\n"));
+                }
+            }
+            for asset in &node.assets {
+                let trimmed = asset.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_image_asset_path(trimmed) {
+                    out.push_str(&format!("![{}]({})\n\n", node.title, trimmed));
+                } else {
+                    out.push_str(&format!("<!-- ai-note: ここに「{}」のスクリーンショットを挿入 -->\n\n", trimmed));
                 }
             }
             if !node.children.is_empty() {
@@ -1529,12 +2048,15 @@ fn generate_manuscript_with(
                     })
                 })
                 .collect();
+            let mut section_assets = Vec::new();
+            collect_node_assets(section_node, &owner_page.page_rel, &mut section_assets);
             let prompt = format!(
                 "{}\n\nWrite ONLY the Japanese Markdown section starting with `{} {}` for page `{}` (`# {}`).\n\
                  Rules:\n\
                  - Cover every child heading and bullet point in `section_outline` faithfully.\n\
                  - Do NOT include the page's top `# H1` title; start with `{} {}`.\n\
-                 - Never invent fake image paths; if a screenshot is needed, leave `<!-- ai-note: ここに「...」画面のスクリーンショットを挿入 -->`.\n\
+                 - If `planned_assets` contains `existing_image` items, embed them using Markdown image syntax with their exact `href`. For `planned_screenshot` items, insert `<!-- ai-note: ここに「...」のスクリーンショットを挿入 -->`.\n\
+                 - Never invent fake image paths; if another screenshot is needed, leave `<!-- ai-note: ここに「...」画面のスクリーンショットを挿入 -->`.\n\
                  - Do not invent UI names or features outside the supplied context.\n\
                  {glossary_hint}\n\
                  Input JSON: {}",
@@ -1551,6 +2073,7 @@ fn generate_manuscript_with(
                     "page_note": owner_page.note,
                     "section_heading_level": heading_level,
                     "section_outline": section_node,
+                    "planned_assets": section_assets,
                     "other_pages_for_links": sibling_links,
                     "user_instruction": extra_instruction,
                     "brief": brief,
@@ -1651,6 +2174,7 @@ fn generate_manuscript_with(
                     })
                 })
                 .collect();
+            let target_assets = collect_target_assets(target);
             let prompt = format!(
                 "{}\n\nWrite a complete, well-structured Japanese Markdown manual page for `{}`.\n\
                  Rules:\n\
@@ -1658,6 +2182,7 @@ fn generate_manuscript_with(
                  - Follow the heading hierarchy (`##`, `###`, `####`) and cover every note and bullet point defined in `page_outline`.\n\
                  - Write clear, actionable prose, numbered procedures, expected outcomes, and helpful GitHub Alerts (`> [!TIP]`, `> [!NOTE]`, `> [!IMPORTANT]`) or Mermaid diagrams where appropriate.\n\
                  - When linking to other pages in this manual, ONLY use the exact `href` values in `other_pages_for_links`.\n\
+                 - If `planned_assets` contains `existing_image` items, embed them using Markdown image syntax with their exact `href`. For `planned_screenshot` items, insert `<!-- ai-note: ここに「...」のスクリーンショットを挿入 -->`.\n\
                  - Never invent nonexistent image file paths; where a screenshot would help, insert `<!-- ai-note: ここに「...」画面のスクリーンショットを挿入 -->`.\n\
                  - Do NOT invent product features or UI labels outside the supplied outline, brief, and application context.\n\
                  {glossary_hint}\n\
@@ -1674,6 +2199,7 @@ fn generate_manuscript_with(
                         "note": target.note,
                         "children": target.children,
                     },
+                    "planned_assets": target_assets,
                     "other_pages_for_links": cross_links,
                     "user_instruction": extra_instruction,
                     "brief": brief,
@@ -1974,5 +2500,87 @@ mod tests {
         let verbatim_root = root.canonicalize().unwrap();
         let verbatim_imported = import_existing_outline(&verbatim_root).unwrap();
         assert_eq!(verbatim_imported["imported_pages"], 2);
+    }
+
+    #[test]
+    fn outline_status_assets_presets_single_page_import_and_ai_review() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("docs/運用 ガイド")).unwrap();
+        fs::write(
+            root.join("manual_setting.json"),
+            r#"{"docs":"docs","output":"site","connection_type":"none","mkdocs":{"site_name":"拡張テスト"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("docs/運用 ガイド/手順.md"),
+            "# 運用手順\n\n## 事前確認\n\n環境を確認します。\n\n### 権限チェック\n\n管理者権限が必要です。\n",
+        )
+        .unwrap();
+
+        // Presets
+        for preset in ["standard", "procedure", "admin", "faq"] {
+            let tpl = build_starter_template(root, Some("テストアプリ"), Some(preset)).unwrap();
+            let nodes = tpl["outline"]["nodes"].as_array().unwrap();
+            assert_eq!(nodes.len(), 4);
+        }
+
+        // Single-page import with Japanese + space path & heading_positions
+        let single = import_single_page_outline(root, "運用 ガイド/手順.md").unwrap();
+        assert_eq!(single["title"], "運用手順");
+        assert_eq!(single["children"].as_array().unwrap().len(), 1);
+        let positions = single["page_states"]["運用 ガイド/手順.md"]["heading_positions"]
+            .as_array()
+            .unwrap();
+        assert!(positions.iter().any(|p| p["title"] == "事前確認" && p["level"] == 2));
+
+        // Status & assets roundtrip + deterministic skeleton output
+        let doc = OutlineDocument {
+            version: 1,
+            title: "拡張テスト".into(),
+            updated_at: String::new(),
+            nodes: vec![OutlineNode {
+                id: "p1".into(),
+                title: "運用手順".into(),
+                note: String::new(),
+                kind: "page".into(),
+                page: Some("運用 ガイド/手順.md".into()),
+                collapsed: false,
+                status: "review".into(),
+                assets: vec!["assets/main.png".into(), "設定画面のスクショ".into()],
+                children: vec![OutlineNode {
+                    id: "h1".into(),
+                    title: "事前確認".into(),
+                    note: "確認事項".into(),
+                    kind: "heading".into(),
+                    page: None,
+                    collapsed: false,
+                    status: "done".into(),
+                    assets: vec!["assets/check.png".into()],
+                    children: Vec::new(),
+                }],
+            }],
+        };
+        let saved = save_outline(root, doc.clone(), false).unwrap();
+        assert_eq!(saved["outline"]["nodes"][0]["status"], "review");
+        assert_eq!(saved["outline"]["nodes"][0]["assets"].as_array().unwrap().len(), 2);
+
+        let skel = generate_manuscript(root, Some(doc.clone()), "page", Some("p1"), None, false, None).unwrap();
+        let md = skel["items"][0]["generated_content"].as_str().unwrap();
+        assert!(md.contains("![事前確認](assets/check.png)"));
+
+        // AI review with mock
+        let mut mock_review = |prompt: &str, _schema: &Value| -> Result<Value, String> {
+            assert!(prompt.contains("運用手順"));
+            Ok(json!({
+                "summary": "全体構成は良好ですが、復旧手順の追加を推奨します。",
+                "strengths": ["手順が明確"],
+                "gaps": ["エラー発生時の復旧手順が不足"],
+                "duplicates": [],
+                "flow_suggestions": ["事前確認の前に全体像を追加"]
+            }))
+        };
+        let review = review_outline_with(root, Some(doc), &mut mock_review).unwrap();
+        assert_eq!(review["gaps"].as_array().unwrap().len(), 1);
     }
 }

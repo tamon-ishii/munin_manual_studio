@@ -68,17 +68,42 @@ pub fn execute(request:&Value)->Result<Value,String>{
     let root=Path::new(request["root"].as_str().ok_or("root is required")?);
     if !root.is_dir(){return Err("Project directory does not exist".into());}
     match request["action"].as_str().unwrap_or(""){
-        "target-launch"=>crate::target_application::launch(root),
-        "windows"=>serde_json::to_value(markits::window_capture::list_windows()?).map_err(|e|e.to_string()),
-        action @ ("operations-schema" | "operations-validate" | "operations-inspect" | "operations-attach" | "operations-run" | "operations-resume") => crate::operation_script::execute(root,action,request),
+        "target-launch"=>{
+            let root = root.to_path_buf();
+            crate::platform::run_on_interactive_desktop(move || crate::target_application::launch(&root))
+        },
+        "windows"=>crate::platform::run_on_interactive_desktop(|| {
+            serde_json::to_value(crate::window_capture::list_windows()?).map_err(|e|e.to_string())
+        }),
+        action @ ("operations-run" | "operations-resume") => {
+            let root = root.to_path_buf();
+            let action = action.to_string();
+            let request = request.clone();
+            crate::platform::run_on_interactive_desktop(move || {
+                crate::operation_script::execute(&root, &action, &request)
+            })
+        },
+        action @ ("operations-schema" | "operations-validate" | "operations-inspect" | "operations-attach") => crate::operation_script::execute(root,action,request),
         "capture"=>{
-            let window=request["window"].as_str().filter(|s|!s.trim().is_empty()).ok_or("Choose a window ID from windows first")?;
-            if !markits::window_capture::list_windows()?.iter().any(|item|item.id==window){return Err("Window ID was not found; refresh windows".into());}
+            let window=request["window"].as_str().filter(|s|!s.trim().is_empty()).ok_or("Choose a window ID from windows first")?.to_string();
             let output=output_path(root,request)?;
-            markits::window_capture::activate_window(window)?;
+            let output_label=request["output"].clone();
             let detect_ui=request["detect_ui"]!=false;
-            let captured=markits::window_capture::capture_window(window,0,&output,detect_ui,detect_ui.then_some(window))?;
-            Ok(json!({"output":request["output"],"window":captured}))
+            crate::platform::run_on_interactive_desktop(move || {
+                let windows = crate::window_capture::list_windows()?;
+                if !windows.iter().any(|item|item.id==window){
+                    let diag = crate::platform::windows_desktop_diagnostics();
+                    let detail = if windows.is_empty() {
+                        format!("stage: list_windows returned 0 windows; {diag}")
+                    } else {
+                        format!("stage: match_window_id; {} visible windows found; {diag}", windows.len())
+                    };
+                    return Err(format!("Window ID was not found; refresh windows (window={window}; {detail})"));
+                }
+                crate::window_capture::activate_window(&window)?;
+                let captured=crate::window_capture::capture_window(&window,0,&output,detect_ui,detect_ui.then_some(window.as_str()))?;
+                Ok(json!({"output":output_label,"window":captured}))
+            })
         },
         "attach-uimap" => {
             let image = path(root, request, "image")?;
@@ -116,9 +141,36 @@ pub fn execute(request:&Value)->Result<Value,String>{
     }
 }
 
+fn action_requires_interactive_desktop(action: &str) -> bool {
+    matches!(
+        action,
+        "windows" | "capture" | "target-launch" | "operations-run" | "operations-resume"
+    )
+}
+
 pub fn run_files(input:&Path,output:&Path)->Result<(),String>{
     if input==output{return Err("Request and response paths must be different".into());}
-    let result=fs::read(input).map_err(|e|e.to_string()).and_then(|bytes|serde_json::from_slice::<Value>(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes)).map_err(|e|e.to_string())).and_then(|request|execute(&request));
+    let parsed = fs::read(input)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| {
+            serde_json::from_slice::<Value>(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+                .map_err(|e| e.to_string())
+        });
+    if let Ok(ref request) = parsed {
+        let action = request["action"].as_str().unwrap_or("");
+        if action_requires_interactive_desktop(action) && !crate::platform::is_on_interactive_desktop() {
+            match crate::platform::relaunch_studio_tools_on_interactive_desktop(input, output) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    let response = json!({"ok": false, "error": error});
+                    return fs::write(output, serde_json::to_vec_pretty(&response).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string());
+                }
+            }
+        }
+    }
+    let result=parsed.and_then(|request|execute(&request));
     let response=match result{Ok(value)=>json!({"ok":true,"result":value}),Err(error)=>json!({"ok":false,"error":error})};
     fs::write(output,serde_json::to_vec_pretty(&response).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
 }

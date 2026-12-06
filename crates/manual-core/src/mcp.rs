@@ -6,8 +6,56 @@ use std::{
 };
 
 pub const FLAG: &str = "--studio-mcp";
+pub const OUTLINE_DRAFT_PREFIX: &str = "outline-draft:";
 const NAME: &str = "munin-studio";
 const PROTOCOL_VERSION: &str = "2025-11-25";
+
+pub(crate) fn outline_agent_args(
+    agent: &str,
+    root: &Path,
+    draft_path: &Path,
+) -> Result<Vec<String>, String> {
+    if !matches!(agent, "codex" | "claude") {
+        return Ok(Vec::new());
+    }
+    let root = crate::platform::canonical_clean(root).map_err(|error| error.to_string())?;
+    let executable = std::env::current_exe()
+        .map(|p| crate::platform::strip_windows_verbatim(&p))
+        .map_err(|error| error.to_string())?;
+    let command = executable
+        .to_str()
+        .ok_or("Studio executable path is not UTF-8")?;
+    let root_str = root.to_str().ok_or("Studio project path is not UTF-8")?;
+    let draft_clean = crate::platform::strip_windows_verbatim(draft_path);
+    let draft_str = draft_clean
+        .to_str()
+        .ok_or("Outline draft path is not UTF-8")?;
+    let draft_arg = format!("{OUTLINE_DRAFT_PREFIX}{draft_str}");
+    let args = [FLAG, root_str, draft_arg.as_str()];
+    if agent == "claude" {
+        let config = json!({"mcpServers": { (NAME): {
+            "type": "stdio", "command": command, "args": args
+        }}});
+        return Ok(vec!["--mcp-config".into(), config.to_string()]);
+    }
+    let mut config = Vec::new();
+    for (key, value) in [
+        ("command", toml::Value::String(command.into())),
+        (
+            "args",
+            toml::Value::Array(
+                args.into_iter()
+                    .map(|arg| toml::Value::String(arg.into()))
+                    .collect(),
+            ),
+        ),
+        ("enabled", toml::Value::Boolean(true)),
+        ("tool_timeout_sec", toml::Value::Integer(190)),
+    ] {
+        config.extend(["-c".into(), format!("mcp_servers.{NAME}.{key}={value}")]);
+    }
+    Ok(config)
+}
 
 pub(crate) fn terminal_args(
     agent: &str,
@@ -54,13 +102,26 @@ pub(crate) fn terminal_args(
     Ok(config)
 }
 
-pub fn run(root: &Path, mailbox: Option<&Path>) -> Result<(), String> {
+pub fn run(root: &Path, mailbox_or_draft: Option<&Path>) -> Result<(), String> {
     let root = root.canonicalize().map_err(|error| error.to_string())?;
     if !root.is_dir() {
         return Err("Studio project must be a directory".into());
     }
-    serve(&root, mailbox, io::stdin().lock(), io::stdout().lock())
-        .map_err(|error| error.to_string())
+    let (mailbox, draft_path) = match mailbox_or_draft.and_then(|p| p.to_str()) {
+        Some(raw) if raw.starts_with(OUTLINE_DRAFT_PREFIX) => {
+            let path_str = raw.trim_start_matches(OUTLINE_DRAFT_PREFIX);
+            (None, Some(std::path::PathBuf::from(path_str)))
+        }
+        _ => (mailbox_or_draft, None),
+    };
+    serve(
+        &root,
+        mailbox,
+        draft_path.as_deref(),
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -74,7 +135,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
-fn tools(insertion: bool) -> Vec<Value> {
+fn tools(insertion: bool, draft_mode: bool) -> Vec<Value> {
     let path = json!({"type": "string", "description": "Path relative to the Studio project"});
     let mut tools = vec![
         tool(
@@ -139,6 +200,29 @@ fn tools(insertion: bool) -> Vec<Value> {
                 "image": path, "script_only": {"type": "boolean"}
             }),
             &["image"],
+        ),
+        tool(
+            "operations-run",
+            "Execute a validated MarkIts operation script against a live window and capture screenshots with embedded operation metadata.",
+            json!({
+                "window": {"type": "string", "description": "Current window ID from the windows tool"},
+                "output": path,
+                "script": {"type": "object", "description": "Validated operation script"},
+                "return_failure": {"type": "boolean", "description": "Return partial failure manifest instead of an error"}
+            }),
+            &["window", "output", "script"],
+        ),
+        tool(
+            "operations-resume",
+            "Resume a failed MarkIts operation script from its checkpoint after checking the target app state.",
+            json!({
+                "window": {"type": "string", "description": "Current window ID from the windows tool"},
+                "output": path,
+                "script": {"type": "object", "description": "Operation script matching completed steps"},
+                "retry_failed": {"type": "boolean", "description": "Confirm retrying the failed step"},
+                "return_failure": {"type": "boolean"}
+            }),
+            &["window", "output", "script", "retry_failed"],
         ),
         tool(
             "find-images",
@@ -213,13 +297,62 @@ fn tools(insertion: bool) -> Vec<Value> {
         tool("translation-diff-plan", "Extract Git diffs from a source-language page and produce a differential synchronization plan for the target translation page.",
             json!({"source_page":{"type":"string"},"target_page":{"type":"string"},"base_ref":{"type":"string"},"target_language":{"type":"string"}}),
             &["source_page","target_page"]),
+        tool("outline-read", "Read the current project outline (.munin/outline.json), existing page states, and heading positions.",
+            json!({}),
+            &[]),
+        tool("outline-context", "Read project context needed to design a manual outline: brief, application context, glossary, existing pages/headings, and current outline.",
+            json!({"query":{"type":"string","description":"Optional topic or user request for glossary matching"}}),
+            &[]),
+        tool("outline-import-existing", "Import heading structure from existing Markdown manuscripts in the project into an outline.",
+            json!({"save":{"type":"boolean","description":"When true, also save the imported outline to .munin/outline.json"}}),
+            &[]),
+        tool("outline-template", "Generate a starter manual outline template (standard, procedure, admin, or faq).",
+            json!({"topic":{"type":"string"},"preset":{"type":"string","description":"standard, procedure, admin, or faq"}}),
+            &[]),
+        tool("outline-generate-skeleton", "Generate deterministic Markdown heading skeleton drafts from the current outline without calling an LLM.",
+            json!({"scope":{"type":"string","description":"all, page, or section"},"target_id":{"type":"string"}}),
+            &[]),
     ]);
+    if draft_mode {
+        tools.extend([
+            tool("outline-propose-draft", "Submit a proposed full manual outline draft (title and hierarchical nodes array of sections/pages/headings/points) for Studio preview without overwriting .munin/outline.json.",
+                json!({
+                    "title":{"type":"string","description":"Manual title"},
+                    "nodes":{"type":"array","items":{"type":"object"},"description":"Top-level outline nodes (kind: page or section, with title, note, optional page .md filename, and nested children headings/points)"}
+                }),
+                &["title","nodes"]),
+            tool("outline-propose-children", "Submit proposed child outline items (headings or points) for a target node without overwriting .munin/outline.json.",
+                json!({
+                    "target_id":{"type":"string","description":"Target node ID being expanded"},
+                    "children":{"type":"array","items":{"type":"object"},"description":"Proposed child items (kind: heading or point, with title, note, optional children)"},
+                    "inside_page":{"type":"boolean","description":"Whether the target node is inside a page"}
+                }),
+                &["target_id","children"]),
+        ]);
+    } else {
+        tools.extend([
+            tool("outline-save", "Validate, normalize, and save the project manual outline to .munin/outline.json (optionally syncing publication nav).",
+                json!({
+                    "title":{"type":"string","description":"Manual title"},
+                    "nodes":{"type":"array","items":{"type":"object"},"description":"Top-level outline nodes (kind: page or section, with title, note, optional page .md filename, and nested children)"},
+                    "sync_nav":{"type":"boolean","description":"Also synchronize publication nav in manual_setting.json"}
+                }),
+                &["title","nodes"]),
+            tool("outline-add-children", "Append child nodes (headings, points, or pages) under an existing outline node by target_id and save .munin/outline.json.",
+                json!({
+                    "target_id":{"type":"string","description":"Target node ID"},
+                    "children":{"type":"array","items":{"type":"object"},"description":"Child items to append"}
+                }),
+                &["target_id","children"]),
+        ]);
+    }
     tools
 }
 
 fn call_tool(
     root: &Path,
     mailbox: Option<&Path>,
+    draft_path: Option<&Path>,
     catalog: &[Value],
     params: &Value,
 ) -> Result<Value, (i32, &'static str)> {
@@ -251,9 +384,14 @@ fn call_tool(
             Some("string") => value.is_string(),
             Some("boolean") => value.is_boolean(),
             Some("object") => value.is_object(),
-            Some("array") => value
-                .as_array()
-                .is_some_and(|items| items.iter().all(|v| v.is_string())),
+            Some("array") => {
+                let item_type = schema["properties"][key]["items"]["type"].as_str();
+                value.as_array().is_some_and(|items| match item_type {
+                    Some("object") => items.iter().all(|v| v.is_object()),
+                    Some("string") | None => items.iter().all(|v| v.is_string()),
+                    _ => true,
+                })
+            }
             Some("integer") => value.as_u64().is_some_and(|number| number <= 4096),
             _ => false,
         };
@@ -265,7 +403,7 @@ fn call_tool(
     request.insert("action".into(), json!(name));
     let request = Value::Object(request);
     let outcome = match name {
-        "windows" | "capture" => crate::terminal_tools::invoke_isolated(root, &request),
+        "windows" | "capture" | "operations-run" | "operations-resume" => crate::terminal_tools::invoke_isolated(root, &request),
         "annotate-and-insert" => annotate_and_insert(root, mailbox, request),
         "active-editor" => editor_request(mailbox, name, &request, 10),
         "insert-image" => insert_image(root, mailbox, &request),
@@ -316,6 +454,64 @@ fn call_tool(
         "project-overview" => crate::project_dashboard::overview(root),
         "translation-diff-plan" => crate::derivative::translation_diff_plan(root, request["source_page"].as_str().unwrap(), request["target_page"].as_str().unwrap(), request["base_ref"].as_str(), request["target_language"].as_str(), false),
         "find-images" => find_images(root, request["query"].as_str().unwrap_or_default()),
+        "outline-read" => crate::outline_authoring::read_outline(root),
+        "outline-context" => crate::outline_authoring::collect_outline_context(root, request["query"].as_str()),
+        "outline-import-existing" => {
+            let imported = crate::outline_authoring::import_existing_outline(root);
+            if request["save"].as_bool() == Some(true) {
+                imported.and_then(|val| {
+                    let doc: crate::outline_authoring::OutlineDocument =
+                        serde_json::from_value(val["outline"].clone()).map_err(|e| e.to_string())?;
+                    crate::outline_authoring::save_outline(root, doc, false)
+                })
+            } else {
+                imported
+            }
+        }
+        "outline-template" => crate::outline_authoring::build_starter_template(
+            root,
+            request["topic"].as_str(),
+            request["preset"].as_str(),
+        ),
+        "outline-generate-skeleton" => crate::outline_authoring::generate_manuscript(
+            root,
+            None,
+            request["scope"].as_str().unwrap_or("all"),
+            request["target_id"].as_str(),
+            None,
+            false,
+            None,
+        ),
+        "outline-save" => crate::outline_authoring::save_outline_from_mcp(
+            root,
+            request["title"].as_str().unwrap_or(""),
+            request["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+            request["sync_nav"].as_bool().unwrap_or(false),
+        ),
+        "outline-add-children" => crate::outline_authoring::add_children_from_mcp(
+            root,
+            request["target_id"].as_str().unwrap_or(""),
+            request["children"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+        ),
+        "outline-propose-draft" => match draft_path {
+            Some(path) => crate::outline_authoring::propose_draft_to_file(
+                root,
+                path,
+                request["title"].as_str().unwrap_or(""),
+                request["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+            ),
+            None => Err("outline-propose-draft is only available in outline draft sessions".into()),
+        },
+        "outline-propose-children" => match draft_path {
+            Some(path) => crate::outline_authoring::propose_children_to_file(
+                root,
+                path,
+                request["target_id"].as_str().unwrap_or(""),
+                request["children"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                request["inside_page"].as_bool().unwrap_or(true),
+            ),
+            None => Err("outline-propose-children is only available in outline draft sessions".into()),
+        },
         _ => crate::terminal_tools::execute(&request),
     };
     Ok(match outcome {
@@ -526,10 +722,11 @@ fn find_images(root: &Path, query: &str) -> Result<Value, String> {
 fn serve(
     root: &Path,
     mailbox: Option<&Path>,
+    draft_path: Option<&Path>,
     input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
-    let catalog = tools(mailbox.is_some());
+    let catalog = tools(mailbox.is_some(), draft_path.is_some());
     let mut negotiated = false;
     let mut initialized = false;
     for line in input.split(b'\n') {
@@ -569,7 +766,7 @@ fn serve(
                     "ping" => Ok(json!({})),
                     "tools/list" if initialized => Ok(json!({"tools": catalog})),
                     "tools/call" if initialized => {
-                        call_tool(root, mailbox, &catalog, &request["params"])
+                        call_tool(root, mailbox, draft_path, &catalog, &request["params"])
                     }
                     "tools/list" | "tools/call" => Err((-32002, "Server is not initialized")),
                     _ => Err((-32601, "Method not found")),
@@ -621,5 +818,129 @@ mod tests {
         assert_eq!(items.len(), 1, "capture resource and derived PNG must be deduplicated: {items:?}");
         assert_eq!(items[0]["resource_id"], r.id);
         assert_eq!(items[0]["path"], derived.path);
+    }
+
+    fn run_mcp_session(root: &Path, draft_path: Option<&Path>, requests: &[Value]) -> Vec<Value> {
+        let mut input_bytes = Vec::new();
+        for req in requests {
+            input_bytes.extend(serde_json::to_vec(req).unwrap());
+            input_bytes.push(b'\n');
+        }
+        let mut out_bytes = Vec::new();
+        serve(
+            root,
+            None,
+            draft_path,
+            std::io::Cursor::new(input_bytes),
+            &mut out_bytes,
+        )
+        .unwrap();
+        String::from_utf8(out_bytes)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mcp_exposes_operation_run_and_resume_tools() {
+        let list = tools(false, false);
+        let names: Vec<_> = list
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"windows"));
+        assert!(names.contains(&"capture"));
+        assert!(names.contains(&"operations-validate"));
+        assert!(names.contains(&"operations-run"));
+        assert!(names.contains(&"operations-resume"));
+    }
+
+    #[test]
+    fn mcp_outline_draft_and_save_tools_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(
+            root.join("manual_setting.json"),
+            r#"{"docs":"docs","output":"site","connection_type":"none","mkdocs":{"site_name":"MCPテスト製品"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("docs/index.md"), "# はじめに\n\n## 概要\n\n本文です。\n").unwrap();
+
+        // 1. Draft mode: outline-context -> outline-propose-draft does NOT touch .munin/outline.json
+        let draft_file = dir.path().join("draft.json");
+        let draft_responses = run_mcp_session(
+            root,
+            Some(&draft_file),
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"outline-context","arguments":{"query":"導入"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"outline-propose-draft","arguments":{
+                    "title":"MCP作成マニュアル",
+                    "nodes":[{
+                        "title":"はじめに",
+                        "kind":"page",
+                        "page":"index.md",
+                        "note":"全体像",
+                        "children":[{"title":"特長","kind":"heading","note":"主要機能"}]
+                    }]
+                }}}),
+            ],
+        );
+        let listed_tools = draft_responses[1]["result"]["tools"].as_array().unwrap();
+        assert!(listed_tools.iter().any(|t| t["name"] == "outline-propose-draft"));
+        assert!(!listed_tools.iter().any(|t| t["name"] == "outline-save"));
+
+        let ctx_payload: Value =
+            serde_json::from_str(draft_responses[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ctx_payload["site_name"], "MCPテスト製品");
+
+        let propose_payload: Value =
+            serde_json::from_str(draft_responses[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(propose_payload["accepted"], true);
+        assert_eq!(propose_payload["page_count"], 1);
+        assert!(!root.join(".munin/outline.json").exists());
+        assert!(draft_file.is_file());
+
+        // 2. Normal mode: outline-save -> outline-add-children -> outline-read
+        let normal_responses = run_mcp_session(
+            root,
+            None,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"outline-save","arguments":{
+                    "title":"保存マニュアル",
+                    "nodes":[{"title":"はじめに","kind":"page","page":"index.md","children":[]}],
+                    "sync_nav":true
+                }}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"outline-read","arguments":{}}}),
+            ],
+        );
+        let saved_payload: Value =
+            serde_json::from_str(normal_responses[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(saved_payload["saved"], true);
+        assert_eq!(saved_payload["synced_nav_count"], 1);
+        assert!(root.join(".munin/outline.json").is_file());
+
+        let node_id = saved_payload["outline"]["nodes"][0]["id"].as_str().unwrap().to_string();
+        let add_responses = run_mcp_session(
+            root,
+            None,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"outline-add-children","arguments":{
+                    "target_id": node_id,
+                    "children":[{"title":"クイックスタート","kind":"heading","note":"最初の手順"}]
+                }}}),
+            ],
+        );
+        let add_payload: Value =
+            serde_json::from_str(add_responses[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(add_payload["added_count"], 1);
     }
 }

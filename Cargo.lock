@@ -3312,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "manual-studio"
-version = "0.9.39"
+version = "0.9.40"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3334,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "markits"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "arboard",
  "ashpd 0.13.13",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "markits-desktop"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "arboard",
  "base64 0.22.1",

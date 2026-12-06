@@ -4,6 +4,8 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { currentTheme, type ThemeId } from "./theme";
 import { confirmAction } from "./imageDialogs";
+import { createImeDuplicateFilter } from "./terminalImeFilter";
+export { createImeDuplicateFilter, type ImeDuplicateFilter } from "./terminalImeFilter";
 
 export interface TerminalPaneOptions {
   rpc: (action: string, options?: Record<string, unknown>, root?: string) => Promise<string>;
@@ -271,6 +273,14 @@ export function setupTerminalPane(
   const fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
   terminal.open(container);
+  const imeFilter = createImeDuplicateFilter();
+  const terminalTextarea = terminal.textarea;
+  const handleCompositionStart = () => imeFilter.onCompositionStart();
+  const handleCompositionEnd = (event: CompositionEvent) => {
+    imeFilter.onCompositionEnd(event.data || "");
+  };
+  terminalTextarea?.addEventListener("compositionstart", handleCompositionStart);
+  terminalTextarea?.addEventListener("compositionend", handleCompositionEnd);
   const focusTerminal=()=>terminal.focus();
   const keepTerminalKeys=(event:KeyboardEvent)=>event.stopPropagation();
   container.addEventListener('click',focusTerminal);
@@ -383,6 +393,7 @@ export function setupTerminalPane(
   // Terminal input handler -> pty-write
   terminal.onData((data) => {
     if (!sessionId) return;
+    if (imeFilter.shouldSuppress(data)) return;
     const id=sessionId,root=sessionRoot,generation=sessionGeneration;
     // Preserve arrow/Enter ordering when user types rapidly.
     inputQueue=inputQueue.then(async()=>{
@@ -593,6 +604,8 @@ export function setupTerminalPane(
       resizeObserver.disconnect();
       container.removeEventListener('click',focusTerminal);
       container.removeEventListener('keydown',keepTerminalKeys);
+      terminalTextarea?.removeEventListener("compositionstart", handleCompositionStart);
+      terminalTextarea?.removeEventListener("compositionend", handleCompositionEnd);
       terminal.dispose();
     },
   };

@@ -100,8 +100,13 @@ try {
   await page.locator("#panel-outline-editor .outline-onboarding-card").waitFor({ state: "visible" });
   await maybeShot(page, "outline-01-onboarding.png");
 
+  const openToolsItem = async (id) => {
+    await page.locator("#outline-tools-menu-btn").click();
+    await page.locator(id).click();
+  };
+
   // 2. Test AI Suggest Dialog sizing & unconfigured AI recovery flow -> opens AI settings tab
-  await page.locator("#outline-ai-suggest-btn").click();
+  await openToolsItem("#outline-ai-suggest-btn");
   const suggestDialog = page.locator("#outline-ai-suggest-dialog");
   await suggestDialog.waitFor({ state: "visible" });
   const suggestMetrics = await suggestDialog.evaluate((el) => ({
@@ -126,9 +131,115 @@ try {
   assert.equal(await page.locator("#settings-tab-text-ai").getAttribute("aria-selected"), "true");
   await page.locator('[data-close-dialog="panel-settings"]').click();
 
+  let cancelCalled = false;
+  let progressStep = 0;
+  let releaseSuggest = null;
+  let holdSuggest = true;
+  const mockSuggestion = async (route) => {
+    const request = route.request().postDataJSON();
+    if (request.action === "agent-progress-clear") {
+      progressStep = 0;
+      await route.fulfill({ json: { output: JSON.stringify({ cleared: true }) } });
+      return;
+    }
+    if (request.action === "agent-progress") {
+      progressStep += 1;
+      const logs = [
+        { time: "18:00:01", message: "Agyセッションを開始しました" },
+        { time: "18:00:02", message: "プロジェクト情報を確認しています" },
+      ];
+      if (progressStep >= 2) {
+        logs.push({ time: "18:00:03", message: "構成・内容を整理しています" });
+      }
+      await route.fulfill({ json: { output: JSON.stringify({ logs, total: logs.length }) } });
+      return;
+    }
+    if (request.action === "agent-cancel") {
+      cancelCalled = true;
+      await route.fulfill({ json: { output: JSON.stringify({ cancelled: true }) } });
+      if (releaseSuggest) {
+        const fn = releaseSuggest;
+        releaseSuggest = null;
+        fn(true);
+      }
+      return;
+    }
+    if (request.action !== "outline-ai-suggest") {
+      await route.continue();
+      return;
+    }
+    assert.equal(request.options.prompt, "運用担当者向けマニュアル");
+    if (holdSuggest) {
+      const wasCancelled = await new Promise((resolve) => {
+        releaseSuggest = resolve;
+      });
+      if (wasCancelled) {
+        await route.fulfill({
+          status: 500,
+          json: { error: "AI生成を中断しました。原稿は変更していません。" },
+        });
+        return;
+      }
+    }
+    await route.fulfill({
+      json: { output: JSON.stringify({ outline: {
+        version: 1, title: "運用ガイド", updated_at: "",
+        nodes: [{
+          id: "draft-page", kind: "page", title: "基本操作", page: "basic.md", note: "",
+          children: [{ id: "draft-heading", kind: "heading", title: "初期設定", note: "準備する項目を説明", children: [] }],
+        }],
+      } }) },
+    });
+  };
+  await page.route("**/__manual/rpc", mockSuggestion);
+
+  // Verify live progress panel & cancel button during AI draft creation
+  await openToolsItem("#outline-ai-suggest-btn");
+  await suggestDialog.locator("#outline-ai-suggest-prompt").fill("運用担当者向けマニュアル");
+  await suggestDialog.locator("#outline-ai-suggest-submit").click();
+  const progressPanel = suggestDialog.locator(".outline-ai-progress-panel");
+  await progressPanel.waitFor({ state: "visible" });
+  await page.waitForFunction(() =>
+    document.querySelector("#outline-ai-suggest-dialog .outline-ai-progress-log")?.textContent?.includes("プロジェクト情報を確認しています"),
+  );
+  await maybeShot(page, "outline-ai-draft-progress.png");
+  await progressPanel.getByRole("button", { name: "中断" }).click();
+  await suggestDialog.locator(".outline-dialog-error-box").waitFor({ state: "visible" });
+  assert.equal(cancelCalled, true, "Cancel button should invoke agent-cancel RPC");
+  assert.match(await suggestDialog.locator(".outline-dialog-error-box").textContent(), /中断しました/);
+  await suggestDialog.getByRole("button", { name: "キャンセル" }).click();
+  await suggestDialog.waitFor({ state: "hidden" });
+
+  holdSuggest = false;
+  async function generateDraftPreview() {
+    await openToolsItem("#outline-ai-suggest-btn");
+    await suggestDialog.locator("#outline-ai-suggest-prompt").fill("運用担当者向けマニュアル");
+    await suggestDialog.locator("#outline-ai-suggest-submit").click();
+    const preview = suggestDialog.getByRole("region", { name: "AIの構成案" });
+    await preview.waitFor({ state: "visible" });
+    assert.match(await preview.textContent(), /基本操作（basic\.md）.*初期設定.*準備する項目を説明/);
+    await assert.rejects(readFile(path.join(root, ".munin/outline.json"), "utf8"), { code: "ENOENT" });
+  }
+  await generateDraftPreview();
+  await maybeShot(page, "outline-ai-draft-preview.png");
+  await suggestDialog.getByRole("button", { name: "キャンセル" }).click();
+  await suggestDialog.waitFor({ state: "hidden" });
+  await page.locator(".outline-onboarding-card").waitFor({ state: "visible" });
+  await generateDraftPreview();
+  await suggestDialog.getByRole("button", { name: "構成案を反映" }).click();
+  await suggestDialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.querySelector("#outline-save-state")?.textContent === "自動保存済み");
+  const appliedDraft = JSON.parse(await readFile(path.join(root, ".munin/outline.json"), "utf8"));
+  assert.equal(appliedDraft.title, "運用ガイド");
+  assert.equal(appliedDraft.nodes[0].children[0].title, "初期設定");
+  await page.unroute("**/__manual/rpc", mockSuggestion);
+
   // 3. Import existing manuscripts (including subfolder & Japanese+space path) into Outline
-  await page.locator("#outline-import-existing-btn").click();
-  await page.locator("#outline-tree-container .outline-node-item").first().waitFor({ state: "visible" });
+  await openToolsItem("#outline-import-existing-btn");
+  await page.waitForFunction(() =>
+    [...document.querySelectorAll("#outline-tree-container input.outline-node-title-input")]
+      .some((input) => input.value === "はじめに"),
+  );
   const importedTitles = await page
     .locator("#outline-tree-container input.outline-node-title-input")
     .evaluateAll((els) => els.map((el) => el.value));
@@ -176,7 +287,7 @@ try {
   await maybeShot(page, "outline-02-tree-editor.png");
 
   // 5. Skeleton output (no AI required) -> Batch Generation Review Dialog & Diff option
-  await page.locator("#outline-generate-skeleton-btn").click();
+  await openToolsItem("#outline-generate-skeleton-btn");
   const reviewDialog = page.locator("#outline-generation-review-dialog");
   await reviewDialog.waitFor({ state: "visible" });
   assert.equal(await reviewDialog.locator(".outline-review-page-item").count(), 2);
@@ -188,6 +299,20 @@ try {
   // 6. AI Expand & AI Section Generation -> Diff Review -> Adopt into real file
   await page.route("**/__manual/rpc", async (route) => {
     const req = route.request().postDataJSON();
+    if (req.action === "outline-ai-review") {
+      await route.fulfill({
+        json: {
+          output: JSON.stringify({
+            summary: "基本構成は明確ですが、トラブル対処の追加を推奨します。",
+            strengths: ["導入から詳細設定まで順序が自然"],
+            gaps: ["エラー発生時の復旧手順が不足"],
+            duplicates: [],
+            flow_suggestions: ["概要の次に前提条件を配置"],
+          }),
+        },
+      });
+      return;
+    }
     if (req.action === "outline-ai-suggest" && req.options?.mode === "expand") {
       await route.fulfill({
         json: {
@@ -289,27 +414,53 @@ try {
     await route.continue();
   });
 
-  // Click "AI展開" on "システム要件"
-  const sysReqItem = page
-    .locator("#outline-tree-container .outline-node-item")
-    .filter({ has: page.locator('input[value="システム要件"]') })
-    .first();
-  // Use evaluate check via input values to find the exact row
-  const aiExpandButtons = page.locator("#outline-tree-container .outline-node-row button", {
-    hasText: "AI展開",
-  });
-  await aiExpandButtons.nth(1).click();
+  // Click "⋯" -> "AI展開（子項目を提案）…" on "概要" -> Preview & selective add dialog
+  const moreButtons = page.locator("#outline-tree-container .outline-node-row button.outline-more-btn");
+  await moreButtons.nth(1).click();
+  await page.locator(".outline-popover-menu").getByRole("menuitem", { name: "AI展開（子項目を提案）…" }).click();
+  const expandDialog = page.locator("#outline-ai-expand-dialog");
+  await expandDialog.waitFor({ state: "visible" });
+  await expandDialog.locator("#outline-ai-expand-prompt").fill("推奨スペックを含めて");
+  await expandDialog.locator("#outline-ai-expand-submit").click();
+  await expandDialog.locator("#outline-ai-expand-apply").waitFor({ state: "visible" });
+  await maybeShot(page, "outline-07-ai-expand-preview.png");
+  await expandDialog.locator("#outline-ai-expand-apply").click();
+  await expandDialog.waitFor({ state: "hidden" });
   await page.waitForFunction(() =>
     [...document.querySelectorAll("#outline-tree-container input.outline-node-title-input")].some(
       (el) => el.value === "推奨スペックの確認",
     ),
   );
 
-  // Click "節を生成" on "概要" heading -> verify Diff dialog opens & adopts cleanly!
-  const sectionGenBtn = page
-    .locator("#outline-tree-container .outline-node-row button", { hasText: "節を生成" })
-    .first();
-  await sectionGenBtn.click();
+  // Test AI Outline Review dialog via Tools menu
+  await openToolsItem("#outline-ai-review-btn");
+  const aiReviewDialog = page.locator("#outline-ai-review-dialog");
+  await aiReviewDialog.waitFor({ state: "visible" });
+  assert.match(await aiReviewDialog.textContent(), /エラー発生時の復旧手順が不足/);
+  await maybeShot(page, "outline-08-ai-review-dialog.png");
+  await aiReviewDialog.getByRole("button", { name: "確認を完了" }).click();
+  await aiReviewDialog.waitFor({ state: "hidden" });
+
+  // Test status update via row "⋯" menu & progress summary, search filter, Markdown I/O
+  await moreButtons.first().click();
+  await page.locator(".outline-popover-menu").getByRole("menuitem", { name: /状態：完了/ }).click();
+  assert.match(await page.locator("#outline-progress-summary").textContent(), /1\/2 完了/);
+
+  await page.locator("#outline-search-input").fill("通知の設定");
+  assert.equal(await page.locator("#outline-tree-container input.outline-node-title-input").count(), 2);
+  await page.locator("#outline-search-input").fill("");
+
+  await openToolsItem("#outline-md-io-btn");
+  const mdIoDialog = page.locator("#outline-md-io-dialog");
+  await mdIoDialog.waitFor({ state: "visible" });
+  assert.match(await mdIoDialog.locator("#outline-md-export-area").inputValue(), /はじめに/);
+  await maybeShot(page, "outline-09-markdown-io.png");
+  await mdIoDialog.getByRole("button", { name: "キャンセル" }).click();
+  await mdIoDialog.waitFor({ state: "hidden" });
+
+  // Click "⋯" -> "この節をAI生成" on "概要" heading -> verify Diff dialog opens & adopts cleanly!
+  await moreButtons.nth(1).click();
+  await page.locator(".outline-popover-menu").getByRole("menuitem", { name: "この節をAI生成" }).click();
   const diffDialog = page.locator("#selection-diff-dialog");
   await diffDialog.waitFor({ state: "visible" });
   assert.match(await diffDialog.textContent(), /アウトラインからAIが自動生成した新しい概要セクションです/);
@@ -331,7 +482,7 @@ try {
   const lastPathInput = page.locator("#outline-tree-container input.outline-page-path-input").last();
   await lastPathInput.fill("faq.md");
   await lastPathInput.dispatchEvent("change");
-  await page.getByText("原稿未作成", { exact: true }).waitFor({ state: "visible" });
+  await page.getByText("未作成", { exact: true }).waitFor({ state: "visible" });
 
   await page.locator("#outline-generate-all-btn").click();
   const genOptsDialog = page.locator("#outline-generate-options-dialog");

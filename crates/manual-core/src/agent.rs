@@ -400,6 +400,84 @@ fn codex_event_message(event: &Value) -> Option<String> {
     }
 }
 
+fn agy_event_message(event: &Value) -> Option<String> {
+    let event_type = event.get("type")?.as_str()?;
+    match event_type {
+        "init" => Some("Agyセッションを開始しました".into()),
+        "step_update" => {
+            let step_type = event
+                .get("step_type")
+                .or_else(|| event.get("step").and_then(|s| s.get("type")))
+                .or_else(|| event.get("subtype"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let tool_name = event
+                .get("tool_name")
+                .or_else(|| event.get("name"))
+                .or_else(|| event.get("step").and_then(|s| s.get("tool_name").or_else(|| s.get("name"))))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            if step_type.contains("tool") || step_type.contains("command") || step_type.contains("mcp") {
+                return Some(match tool_name {
+                    Some(name) => format!("ツールを実行中: {name}"),
+                    None => "ツールを実行しています".into(),
+                });
+            }
+            if step_type.contains("read")
+                || step_type.contains("search")
+                || step_type.contains("list")
+                || step_type.contains("grep")
+                || step_type.contains("find")
+            {
+                return Some("プロジェクト情報を確認しています".into());
+            }
+            if step_type.contains("think") || step_type.contains("reason") || step_type.contains("plan") {
+                return Some("構成・内容を整理しています".into());
+            }
+            if step_type.contains("response")
+                || step_type.contains("message")
+                || step_type.contains("answer")
+                || step_type.contains("text")
+                || step_type.contains("output")
+            {
+                return Some("回答を作成しています".into());
+            }
+            if !step_type.is_empty() {
+                return Some("作業を進めています".into());
+            }
+            None
+        }
+        "tool_use" | "tool_call" => {
+            let name = event
+                .get("tool_name")
+                .or_else(|| event.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            Some(match name {
+                Some(name) => format!("ツールを実行中: {name}"),
+                None => "ツールを実行しています".into(),
+            })
+        }
+        "tool_result" => Some("ツールの実行が完了しました".into()),
+        "assistant" | "message" => Some("回答を作成しています".into()),
+        "result" => Some("Agyの応答を受け取りました".into()),
+        "error" => event
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                event
+                    .get("error")
+                    .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+            })
+            .map(|msg| {
+                let short: String = msg.chars().take(220).collect();
+                format!("Agyエラー: {short}")
+            }),
+        _ => None,
+    }
+}
+
 fn run_codex(
     binary: &str,
     args: &[String],
@@ -651,6 +729,145 @@ pub(crate) fn agent_json_candidate(root: &Path, prompt: &str, schema: &Value, ag
     agent_json_in(root, &prompt, schema, agent, model, true, false)
 }
 
+/// Run a CLI agent with Studio's MCP server attached so it can inspect project context
+/// and submit an outline draft via MCP tools without fragile nested JSON schemas.
+pub(crate) fn run_mcp_outline_agent(
+    root: &Path,
+    prompt: &str,
+    agent: &str,
+    model: &str,
+    draft_path: &Path,
+) -> Result<String, String> {
+    let mcp_args = crate::mcp::outline_agent_args(agent, root, draft_path)?;
+    if mcp_args.is_empty() {
+        return Err(format!("MCP outline execution is not supported for agent: {agent}"));
+    }
+    let binary = which_binary(agent).ok_or_else(|| format!("AI CLI is unavailable: {agent}"))?;
+    let workdir = root;
+    let mut cmd_args: Vec<String> = Vec::new();
+    match agent {
+        "codex" => {
+            cmd_args.extend([
+                "exec".into(),
+                "--ephemeral".into(),
+                "--skip-git-repo-check".into(),
+                "--sandbox".into(),
+                "read-only".into(),
+                "-c".into(),
+                "model_reasoning_effort=\"low\"".into(),
+            ]);
+            cmd_args.extend(mcp_args);
+            cmd_args.extend([
+                "--cd".into(),
+                workdir.to_string_lossy().into_owned(),
+                "--json".into(),
+                prompt.to_string(),
+            ]);
+        }
+        "claude" => {
+            cmd_args.extend([
+                "-p".into(),
+                "--output-format".into(),
+                "json".into(),
+                "--no-session-persistence".into(),
+                "--allowedTools".into(),
+                "mcp__munin-studio__outline-context,mcp__munin-studio__outline-read,mcp__munin-studio__outline-propose-draft,mcp__munin-studio__outline-propose-children,mcp__munin-studio__outline-template".into(),
+            ]);
+            cmd_args.extend(mcp_args);
+            cmd_args.push(prompt.to_string());
+        }
+        _ => return Err(format!("Unsupported MCP outline agent: {agent}")),
+    }
+    if !model.is_empty() {
+        cmd_args.insert(0, model.to_string());
+        cmd_args.insert(0, "--model".to_string());
+    }
+
+    let log_path = progress_log_path(root);
+    log_exchange(
+        root,
+        "request",
+        "AIへ送信：MCP経由でアウトライン構成案を作成",
+        &json!({"agent": agent, "instruction": prompt}),
+    );
+    append_progress(
+        &log_path,
+        &format!("{agent} CLI（MCP連携）を起動しています…"),
+    );
+    let started = Instant::now();
+    let checkpoint = cancellation_checkpoint(root);
+    let mut child = cli_command(&binary.to_string_lossy(), &cmd_args, workdir)
+        .spawn()
+        .map_err(|e| format!("Failed to run {agent}: {e}"))?;
+
+    let stderr = child.stderr.take().ok_or("Failed to read AI errors")?;
+    let stderr_log_path = log_path.clone();
+    let stderr_reader = thread::spawn(move || {
+        let mut text = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            text.push_str(&line);
+            text.push('\n');
+            let message: String = line.chars().take(220).collect();
+            if !message.trim().is_empty() {
+                append_progress(&stderr_log_path, &format!("CLI: {}", message.trim()));
+            }
+        }
+        text
+    });
+
+    let stdout = child.stdout.take().ok_or("Failed to read AI output")?;
+    let stdout_log_path = log_path.clone();
+    let is_codex = agent == "codex";
+    let stdout_reader = thread::spawn(move || -> Result<String, String> {
+        let mut reader = BufReader::new(stdout);
+        let mut stdout_text = String::new();
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            let read = reader
+                .read_until(b'\n', &mut raw_line)
+                .map_err(|e| format!("Failed to read CLI output: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&raw_line)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            stdout_text.push_str(&line);
+            stdout_text.push('\n');
+            if is_codex {
+                if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                    if let Some(message) = codex_event_message(&event) {
+                        append_progress(&stdout_log_path, &message);
+                    }
+                }
+            }
+        }
+        Ok(stdout_text)
+    });
+
+    let exit_status = wait_for_cli(&mut child, root, &checkpoint, operation_timeout(300));
+    let stderr_text = stderr_reader.join().unwrap_or_default();
+    let stdout_str = stdout_reader
+        .join()
+        .map_err(|_| "AI output reader failed")??;
+    let exit_status = exit_status?;
+    append_progress(
+        &log_path,
+        &format!(
+            "{agent} CLI（MCP連携）が完了しました（所要{}秒）",
+            started.elapsed().as_secs()
+        ),
+    );
+    if !exit_status.success() {
+        return Err(format!(
+            "{agent} failed: {}",
+            failure_message(&stderr_text, &stdout_str)
+        ));
+    }
+    Ok(stdout_str)
+}
+
 fn agent_json_in(root: &Path, prompt: &str, schema: &Value, agent: &str, model: &str, candidate: bool, force_cli:bool) -> Result<Value, String> {
     let workdir=root;
     let config = crate::config::read_config(root);
@@ -739,7 +956,7 @@ fn agent_json_in(root: &Path, prompt: &str, schema: &Value, agent: &str, model: 
                 "--input-format".into(),
                 "text".into(),
                 "--output-format".into(),
-                "json".into(),
+                "stream-json".into(),
                 "--json-schema".into(),
                 schema_str.clone(),
                 // Documentation tasks need grounded output, but high reasoning
@@ -804,11 +1021,52 @@ fn agent_json_in(root: &Path, prompt: &str, schema: &Value, agent: &str, model: 
         text
     });
     let mut stdout = child.stdout.take().ok_or("Failed to read AI output")?;
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout
-            .read_to_end(&mut bytes)
-            .map(|_| String::from_utf8_lossy(&bytes).into_owned())
+    let stdout_log_path = log_path.clone();
+    let is_agy = agent == "agy";
+    let stdout_reader = thread::spawn(move || -> Result<String, std::io::Error> {
+        if !is_agy {
+            let mut bytes = Vec::new();
+            stdout
+                .read_to_end(&mut bytes)
+                .map(|_| String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            let mut reader = BufReader::new(stdout);
+            let mut stdout_text = String::new();
+            let mut raw_line = Vec::new();
+            let mut first_output = true;
+            let mut last_progress = String::new();
+            loop {
+                raw_line.clear();
+                let read = reader.read_until(b'\n', &mut raw_line)?;
+                if read == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&raw_line)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
+                if first_output && !line.trim().is_empty() {
+                    append_progress(
+                        &stdout_log_path,
+                        &format!(
+                            "Agyから最初のイベントを受信しました（起動から{}秒）",
+                            started.elapsed().as_secs()
+                        ),
+                    );
+                    first_output = false;
+                }
+                stdout_text.push_str(&line);
+                stdout_text.push('\n');
+                if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                    if let Some(message) = agy_event_message(&event) {
+                        if message != last_progress {
+                            append_progress(&stdout_log_path, &message);
+                            last_progress = message;
+                        }
+                    }
+                }
+            }
+            Ok(stdout_text)
+        }
     });
     let exit_status = wait_for_cli(&mut child, root, &checkpoint, operation_timeout(300));
     let stderr_text = stderr_reader.join().unwrap_or_default();
@@ -837,6 +1095,47 @@ fn agent_json_in(root: &Path, prompt: &str, schema: &Value, agent: &str, model: 
 
 fn parse_cli_answer(agent:&str,stdout:&str,stderr:&str,schema:&Value)->Result<Value,String>{
     if stdout.trim().is_empty(){return Err(empty_cli_answer(agent,stderr));}
+    if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
+        return extract_agent_payload(agent, &parsed, schema).map_err(|error|{
+            if error.contains("EOF while parsing") {empty_cli_answer(agent,stderr)} else {error}
+        });
+    }
+    // Support NDJSON streams (e.g., agy --output-format stream-json) by inspecting JSON lines from the end.
+    let mut parsed_lines: Vec<Value> = Vec::new();
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            parsed_lines.push(val);
+        }
+    }
+    if !parsed_lines.is_empty() {
+        let mut last_err: Option<String> = None;
+        // Prefer explicit terminal result/error envelopes first.
+        for val in &parsed_lines {
+            let is_terminal = val.get("type").and_then(Value::as_str) == Some("result")
+                || val.get("status").is_some()
+                || val.get("structured_output").is_some()
+                || val.get("is_error").and_then(Value::as_bool) == Some(true)
+                || has_schema_properties(val, schema);
+            if !is_terminal { continue; }
+            match extract_agent_payload(agent, val, schema) {
+                Ok(payload) => return Ok(payload),
+                Err(err) => {
+                    if last_err.is_none() {
+                        last_err = Some(if err.contains("EOF while parsing") {
+                            empty_cli_answer(agent, stderr)
+                        } else {
+                            err
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
     let parsed:Value=extract_json_value(stdout).map_err(|e|format!("Failed to parse {agent} JSON: {e}\nOutput was: {stdout}"))?;
     extract_agent_payload(agent, &parsed, schema).map_err(|error|{
         if error.contains("EOF while parsing") {empty_cli_answer(agent,stderr)} else {error}
@@ -1392,6 +1691,43 @@ fs.writeFileSync(process.argv[2], JSON.stringify({content:process.argv[3],extra:
         )
         .unwrap();
         assert_eq!(payload["markdown"], "Final answer");
+    }
+
+    #[test]
+    fn agy_stream_json_events_emit_safe_progress_and_parse_final_result() {
+        let init = json!({"type": "init", "session_id": "abc"});
+        assert_eq!(agy_event_message(&init).as_deref(), Some("Agyセッションを開始しました"));
+
+        let thought = json!({"type": "step_update", "step_type": "thinking", "text": "secret chain of thought"});
+        let thought_msg = agy_event_message(&thought).unwrap();
+        assert_eq!(thought_msg, "構成・内容を整理しています");
+        assert!(!thought_msg.contains("secret chain of thought"));
+
+        let tool = json!({"type": "step_update", "step_type": "tool_call", "tool_name": "read_file"});
+        assert_eq!(agy_event_message(&tool).as_deref(), Some("ツールを実行中: read_file"));
+
+        let schema = json!({
+            "type": "object",
+            "properties": { "title": { "type": "string" } },
+            "required": ["title"]
+        });
+        let ndjson = [
+            r#"{"type":"init","session_id":"s1"}"#,
+            r#"{"type":"step_update","step_type":"thinking","text":"internal"}"#,
+            r#"{"type":"step_update","step_type":"response"}"#,
+            r#"{"type":"result","status":"SUCCESS","structured_output":{"title":"操作マニュアル"}}"#,
+        ]
+        .join("\n");
+        let parsed = parse_cli_answer("agy", &ndjson, "", &schema).unwrap();
+        assert_eq!(parsed["title"], "操作マニュアル");
+
+        let err_ndjson = [
+            r#"{"type":"init"}"#,
+            r#"{"type":"result","status":"ERROR","error":"quota exceeded"}"#,
+        ]
+        .join("\n");
+        let err = parse_cli_answer("agy", &err_ndjson, "", &schema).unwrap_err();
+        assert!(err.contains("quota exceeded"), "{err}");
     }
 
     #[cfg(unix)]

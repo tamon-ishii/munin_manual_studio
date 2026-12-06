@@ -120,7 +120,7 @@ fn command(root: &Path, settings: &Settings) -> Result<Command, String> {
 pub(crate) fn launch(root: &Path) -> Result<Value, String> {
     let settings = read(root)?;
     let mut cmd = command(root, &settings)?;
-    let previous = markits::window_capture::list_windows()?;
+    let previous = crate::window_capture::list_windows()?;
     let checkpoint = crate::agent::cancellation_checkpoint(root);
     crate::agent::log_progress(root, "設定した対象アプリケーションを起動しています。");
     let mut child = cmd
@@ -152,8 +152,8 @@ pub(crate) fn launch(root: &Path) -> Result<Value, String> {
     let mut stable = 0;
     loop {
         crate::agent::check_cancelled(root, &checkpoint)?;
-        let windows = markits::window_capture::list_windows()?;
-        let owners = markits::window_capture::window_process_ids()?;
+        let windows = crate::window_capture::list_windows()?;
+        let owners = crate::window_capture::window_process_ids()?;
         let owned: Vec<_> = windows
             .iter()
             .filter(|w| {

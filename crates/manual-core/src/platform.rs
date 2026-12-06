@@ -243,6 +243,470 @@ pub fn process_executable(pid: u32) -> Option<PathBuf> {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows_desktop {
+    use std::ffi::c_void;
+
+    const UOI_NAME: i32 = 2;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    const DESKTOP_INTERACTIVE_ACCESS: u32 = 0x0001 | 0x0002 | 0x0008 | 0x0040 | 0x0080 | 0x0100;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenMandatoryLabel {
+        label: SidAndAttributes,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn ProcessIdToSessionId(pid: u32, session_id: *mut u32) -> i32;
+        fn CreateProcessW(
+            application_name: *const u16,
+            command_line: *mut u16,
+            process_attributes: *mut c_void,
+            thread_attributes: *mut c_void,
+            inherit_handles: i32,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_directory: *const u16,
+            startup_info: *mut StartupInfoW,
+            process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
+        fn TerminateProcess(handle: *mut c_void, exit_code: u32) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetProcessWindowStation() -> *mut c_void;
+        fn GetThreadDesktop(thread_id: u32) -> *mut c_void;
+        fn GetUserObjectInformationW(
+            obj: *mut c_void,
+            index: i32,
+            info: *mut c_void,
+            len: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> *mut c_void;
+        fn OpenDesktopW(
+            desktop: *const u16,
+            flags: u32,
+            inherit: i32,
+            desired_access: u32,
+        ) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process: *mut c_void,
+            desired_access: u32,
+            token: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+        fn GetSidSubAuthorityCount(sid: *mut c_void) -> *mut u8;
+        fn GetSidSubAuthority(sid: *mut c_void, sub_authority: u32) -> *mut u32;
+    }
+
+    fn user_object_name(handle: *mut c_void) -> String {
+        if handle.is_null() {
+            return format!("null(err={})", unsafe { GetLastError() });
+        }
+        let mut buf = [0u16; 256];
+        let mut needed = 0u32;
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                handle,
+                UOI_NAME,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 2) as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return format!("unknown(err={})", unsafe { GetLastError() });
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    fn session_id() -> Option<u32> {
+        let mut sid = 0u32;
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+        (ok != 0).then_some(sid)
+    }
+
+    fn integrity_level() -> String {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token.is_null()
+        {
+            return format!("unknown(err={})", unsafe { GetLastError() });
+        }
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe { CloseHandle(token) };
+            return format!("unknown(err={err})");
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return format!("unknown(err={})", unsafe { GetLastError() });
+        }
+        let label = unsafe { &*(buf.as_ptr() as *const TokenMandatoryLabel) };
+        if label.label.sid.is_null() {
+            return "unknown".into();
+        }
+        let count_ptr = unsafe { GetSidSubAuthorityCount(label.label.sid) };
+        if count_ptr.is_null() {
+            return "unknown".into();
+        }
+        let count = unsafe { *count_ptr };
+        if count == 0 {
+            return "unknown".into();
+        }
+        let rid_ptr = unsafe { GetSidSubAuthority(label.label.sid, (count - 1) as u32) };
+        if rid_ptr.is_null() {
+            return "unknown".into();
+        }
+        let rid = unsafe { *rid_ptr };
+        let name = match rid {
+            0x0000 => "Untrusted",
+            0x1000 => "Low",
+            0x2000 => "Medium",
+            0x2100 => "MediumPlus",
+            0x3000 => "High",
+            0x4000 => "System",
+            _ => "Other",
+        };
+        format!("{name}(0x{rid:x})")
+    }
+
+    pub(super) fn current_context() -> (Option<u32>, String, String, String) {
+        let sid = session_id();
+        let winsta = user_object_name(unsafe { GetProcessWindowStation() });
+        let desktop = user_object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) });
+        let integrity = integrity_level();
+        (sid, winsta, desktop, integrity)
+    }
+
+    pub(super) fn diagnostics() -> String {
+        let (sid, winsta, desktop, integrity) = current_context();
+        let sid = sid
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        format!("session={sid}, winsta={winsta}, desktop={desktop}, integrity={integrity}")
+    }
+
+    pub(super) fn is_interactive_desktop() -> bool {
+        let (_, winsta, desktop, _) = current_context();
+        winsta.eq_ignore_ascii_case("WinSta0") && desktop.eq_ignore_ascii_case("Default")
+    }
+
+    fn quote_windows_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+            return arg.to_string();
+        }
+        let mut out = String::from("\"");
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    if backslashes > 0 {
+                        out.push_str(&"\\".repeat(backslashes));
+                        backslashes = 0;
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+        if backslashes > 0 {
+            out.push_str(&"\\".repeat(backslashes * 2));
+        }
+        out.push('"');
+        out
+    }
+
+    pub(super) fn relaunch_studio_tools_on_interactive_desktop(
+        input: &std::path::Path,
+        output: &std::path::Path,
+    ) -> Result<bool, String> {
+        if is_interactive_desktop() {
+            return Ok(false);
+        }
+        if std::env::var_os("MUNIN_INTERACTIVE_DESKTOP_RELAUNCH").is_some() {
+            return Ok(false);
+        }
+        let initial_diag = diagnostics();
+        let exe = std::env::current_exe()
+            .map(|p| super::strip_windows_verbatim(&p))
+            .map_err(|e| format!("Failed to resolve current executable for interactive desktop relaunch: {e} [{initial_diag}]"))?;
+        let input_clean = super::strip_windows_verbatim(input);
+        let output_clean = super::strip_windows_verbatim(output);
+        let cmd_str = format!(
+            "{} --studio-tools {} {}",
+            quote_windows_arg(&exe.to_string_lossy()),
+            quote_windows_arg(&input_clean.to_string_lossy()),
+            quote_windows_arg(&output_clean.to_string_lossy()),
+        );
+        let app_w: Vec<u16> = exe
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut cmd_w: Vec<u16> = cmd_str
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut desktop_w: Vec<u16> = "WinSta0\\Default\0".encode_utf16().collect();
+
+        let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        si.lp_desktop = desktop_w.as_mut_ptr();
+        let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+
+        std::env::set_var("MUNIN_INTERACTIVE_DESKTOP_RELAUNCH", "1");
+        let created = unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0x08000000, // CREATE_NO_WINDOW
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut si,
+                &mut pi,
+            )
+        };
+        std::env::remove_var("MUNIN_INTERACTIVE_DESKTOP_RELAUNCH");
+
+        if created == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "CreateProcessW(lpDesktop=WinSta0\\Default) failed with Win32 error {err} [{initial_diag}]"
+            ));
+        }
+
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 0x00000102;
+        let wait_result = unsafe { WaitForSingleObject(pi.h_process, 360_000) };
+        let mut exit_code = 0u32;
+        if wait_result == WAIT_TIMEOUT {
+            unsafe {
+                TerminateProcess(pi.h_process, 1);
+                CloseHandle(pi.h_thread);
+                CloseHandle(pi.h_process);
+            }
+            return Err(format!(
+                "Interactive desktop worker timed out after 360s [{initial_diag}]"
+            ));
+        }
+        let got_exit = unsafe { GetExitCodeProcess(pi.h_process, &mut exit_code) };
+        unsafe {
+            CloseHandle(pi.h_thread);
+            CloseHandle(pi.h_process);
+        }
+        if wait_result != WAIT_OBJECT_0 {
+            return Err(format!(
+                "WaitForSingleObject failed for interactive desktop worker (result=0x{wait_result:x}) [{initial_diag}]"
+            ));
+        }
+        if output_clean.is_file() {
+            return Ok(true);
+        }
+        Err(format!(
+            "Interactive desktop worker exited without writing response (exit_code={}, got_exit={}) [{initial_diag}]",
+            exit_code,
+            got_exit != 0
+        ))
+    }
+
+    pub(super) fn run_on_interactive_desktop<T, F>(f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let (_, winsta, desktop, _) = current_context();
+        if winsta.eq_ignore_ascii_case("WinSta0") && desktop.eq_ignore_ascii_case("Default") {
+            return f();
+        }
+        let initial_diag = diagnostics();
+        let thread_diag = initial_diag.clone();
+        let handle = std::thread::Builder::new()
+            .name("munin-interactive-desktop".into())
+            .spawn(move || -> Result<T, String> {
+                let (desktop_handle, opened_via) = unsafe {
+                    let input = OpenInputDesktop(0, 0, DESKTOP_INTERACTIVE_ACCESS);
+                    if !input.is_null() {
+                        (input, "OpenInputDesktop")
+                    } else {
+                        let input_err = GetLastError();
+                        let default_name: Vec<u16> =
+                            "Default\0".encode_utf16().collect();
+                        let def = OpenDesktopW(
+                            default_name.as_ptr(),
+                            0,
+                            0,
+                            DESKTOP_INTERACTIVE_ACCESS,
+                        );
+                        if !def.is_null() {
+                            (def, "OpenDesktopW(Default)")
+                        } else {
+                            let def_err = GetLastError();
+                            return Err(format!(
+                                "Failed to open interactive desktop (OpenInputDesktop err={input_err}, OpenDesktopW(Default) err={def_err}; {thread_diag})"
+                            ));
+                        }
+                    }
+                };
+                let switched = unsafe { SetThreadDesktop(desktop_handle) };
+                if switched == 0 {
+                    let err = unsafe { GetLastError() };
+                    unsafe { CloseDesktop(desktop_handle) };
+                    return Err(format!(
+                        "Failed to switch thread to interactive desktop via {opened_via} (SetThreadDesktop err={err}; {thread_diag})"
+                    ));
+                }
+                let result = f();
+                unsafe { CloseDesktop(desktop_handle) };
+                result
+            })
+            .map_err(|e| format!("Failed to spawn interactive desktop worker thread: {e} ({initial_diag})"))?;
+        handle
+            .join()
+            .map_err(|_| format!("Interactive desktop worker thread panicked ({initial_diag})"))?
+    }
+}
+
+pub fn windows_desktop_diagnostics() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        windows_desktop::diagnostics()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::new()
+    }
+}
+
+pub fn is_on_interactive_desktop() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_desktop::is_interactive_desktop()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+pub fn relaunch_studio_tools_on_interactive_desktop(
+    input: &Path,
+    output: &Path,
+) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_desktop::relaunch_studio_tools_on_interactive_desktop(input, output)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (input, output);
+        Ok(false)
+    }
+}
+
+pub fn run_on_interactive_desktop<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    #[cfg(target_os = "windows")]
+    {
+        windows_desktop::run_on_interactive_desktop(f)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        f()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

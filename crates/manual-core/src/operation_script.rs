@@ -420,12 +420,30 @@ fn run(root: &Path, request: &Value, plan: &Plan) -> Result<Value, String> {
     let id = request["window"]
         .as_str()
         .ok_or("Choose a current window ID from windows first")?;
-    let window = markits::window_capture::list_windows()?
+    let windows = crate::window_capture::list_windows()
+        .map_err(|err| format!("operations-run: failed to enumerate windows before execution: {err}"))?;
+    let total = windows.len();
+    let window = windows
         .into_iter()
         .find(|window| window.id == id)
-        .ok_or("Target window no longer exists")?;
+        .ok_or_else(|| {
+            let diag = crate::platform::windows_desktop_diagnostics();
+            let stage = if total == 0 {
+                "stage=list_windows_empty (0 visible windows found; the CLI may be running in a restricted sandbox or isolated desktop)"
+            } else {
+                "stage=match_window_id"
+            };
+            if diag.is_empty() {
+                format!("Target window no longer exists (window={id}, visible_windows={total}, {stage})")
+            } else {
+                format!("Target window no longer exists (window={id}, visible_windows={total}, {stage}, {diag})")
+            }
+        })?;
     if window.title != plan.script.window.title {
-        return Err("The window title differs from the observed script target".into());
+        return Err(format!(
+            "The window title differs from the observed script target (window={id}, expected={:?}, actual={:?})",
+            plan.script.window.title, window.title
+        ));
     }
     run_with(
         root,

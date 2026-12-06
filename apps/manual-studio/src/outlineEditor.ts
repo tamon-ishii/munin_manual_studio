@@ -1,31 +1,39 @@
-import { featureDialog } from "./imageDialogs";
+import { confirmAction, featureDialog } from "./imageDialogs";
 import { reviewSelection } from "./selectionAi";
+import {
+  cloneDoc,
+  cloneNodes,
+  collectDuplicatePages,
+  collectOrphanPages,
+  collectPageNodes,
+  computeProgressSummary,
+  countPages,
+  createNodeId,
+  duplicateSubtree,
+  exportOutlineToMarkdown,
+  locateNode,
+  moveNodeRelative,
+  nodeMatchesFilter,
+  OUTLINE_STATUS_LABELS,
+  parseMarkdownToOutlineNodes,
+  plannedHeadings,
+  sanitizeSubtreeInsidePage,
+  suggestPagePath,
+  unmatchedHeadings,
+  type OutlineDocumentData,
+  type OutlineFilterMode,
+  type OutlineNodeItem,
+  type OutlineNodeKind,
+  type OutlineReviewResult,
+  type PageStateInfo,
+} from "./outlineHelpers";
 
-export type OutlineNodeKind = "section" | "page" | "heading" | "point";
-
-export interface OutlineNodeItem {
-  id: string;
-  title: string;
-  note: string;
-  kind: OutlineNodeKind;
-  page?: string;
-  collapsed?: boolean;
-  children: OutlineNodeItem[];
-}
-
-export interface OutlineDocumentData {
-  version: number;
-  title: string;
-  updated_at: string;
-  nodes: OutlineNodeItem[];
-}
-
-interface PageStateInfo {
-  exists: boolean;
-  char_count: number;
-  title: string;
-  headings?: string[];
-}
+export type {
+  OutlineDocumentData,
+  OutlineNodeItem,
+  OutlineNodeKind,
+  OutlineNodeStatus,
+} from "./outlineHelpers";
 
 interface GeneratedPageCandidate {
   node_id: string;
@@ -46,6 +54,9 @@ export interface OutlineEditorOptions {
   openFolderDialog: () => void;
   openAiSettings: () => void;
   openPageInEditor: (page: string) => Promise<void>;
+  openPageHeadingInEditor?: (page: string, start: number, end: number) => Promise<void>;
+  listProjectAssets?: () => string[];
+  moveExistingPageFile?: (fromRelPage: string, toRelPage: string) => Promise<boolean>;
   applyAdoptedContentToOpenEditor: (page: string, nextContent: string, beforeContent: string) => Promise<boolean>;
   refreshWorkspace: () => Promise<void>;
   reportStatus: (message: string, isError?: boolean) => void;
@@ -60,118 +71,13 @@ function formatErr(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function unmatchedHeadings(expected: string[], actual: string[]): string[] {
-  const remaining = new Map<string, number>();
-  for (const title of actual) remaining.set(title, (remaining.get(title) ?? 0) + 1);
-  return expected.filter((title) => {
-    const count = remaining.get(title) ?? 0;
-    if (count === 0) return true;
-    remaining.set(title, count - 1);
-    return false;
-  });
-}
-
-function plannedHeadings(nodes: OutlineNodeItem[]): string[] {
-  return nodes.flatMap((node) => [
-    ...(node.kind === "heading" && node.title.trim() ? [node.title.trim()] : []),
-    ...plannedHeadings(node.children),
-  ]);
-}
-
-let localIdSeq = 1;
-function createNodeId(): string {
-  localIdSeq += 1;
-  return `outline-${Date.now().toString(36)}-${localIdSeq}`;
-}
-
-function cloneNodes(nodes?: OutlineNodeItem[]): OutlineNodeItem[] {
-  if (!Array.isArray(nodes)) return [];
-  return nodes.map((n) => ({
-    id: n.id,
-    title: n.title || "",
-    note: n.note || "",
-    kind: n.kind || "heading",
-    ...(n.page ? { page: n.page } : {}),
-    ...(n.collapsed ? { collapsed: true } : {}),
-    children: cloneNodes(n.children),
-  }));
-}
-
-function cloneDoc(doc: OutlineDocumentData): OutlineDocumentData {
-  return {
-    version: 1,
-    title: doc?.title || "",
-    updated_at: doc?.updated_at || "",
-    nodes: cloneNodes(doc?.nodes),
-  };
-}
-
-function suggestPagePath(title: string, existingNodes: OutlineNodeItem[]): string {
-  const used = new Set<string>();
-  const walk = (items: OutlineNodeItem[]) => {
-    for (const item of items) {
-      if (item.page) used.add(item.page.toLowerCase());
-      walk(item.children);
-    }
-  };
-  walk(existingNodes);
-  if (!used.has("index.md")) return "index.md";
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  const base = slug.length >= 3 ? slug : `page-${String(used.size + 1).padStart(2, "0")}`;
-  let candidate = `${base}.md`;
-  let n = 2;
-  while (used.has(candidate.toLowerCase())) {
-    candidate = `${base}-${n}.md`;
-    n += 1;
-  }
-  return candidate;
-}
-
-interface NodeLocation {
-  parentList: OutlineNodeItem[];
-  index: number;
-  parentNode: OutlineNodeItem | null;
-  insidePage: boolean;
-}
-
-function locateNode(
-  nodes: OutlineNodeItem[],
-  id: string,
-  parentNode: OutlineNodeItem | null = null,
-  insidePage = false,
-): NodeLocation | null {
-  for (let i = 0; i < nodes.length; i++) {
-    const item = nodes[i];
-    if (item.id === id) {
-      return { parentList: nodes, index: i, parentNode, insidePage };
-    }
-    const nextInside = insidePage || item.kind === "page" || Boolean(item.page);
-    const found = locateNode(item.children, id, item, nextInside);
-    if (found) return found;
-  }
-  return null;
-}
-
-function sanitizeSubtreeInsidePage(node: OutlineNodeItem): void {
-  delete node.page;
-  if (node.kind === "page" || node.kind === "section") {
-    node.kind = "heading";
-  }
-  for (const child of node.children) {
-    sanitizeSubtreeInsidePage(child);
-  }
-}
-
-function countPages(nodes: OutlineNodeItem[]): number {
-  let count = 0;
-  for (const n of nodes) {
-    if (n.kind === "page" || Boolean(n.page)) count += 1;
-    count += countPages(n.children);
-  }
-  return count;
+interface MenuItemSpec {
+  id?: string;
+  label: string;
+  danger?: boolean;
+  disabled?: boolean;
+  checked?: boolean;
+  onSelect: () => void;
 }
 
 export function setupOutlineEditor(
@@ -183,14 +89,95 @@ export function setupOutlineEditor(
   let pageStates: Record<string, PageStateInfo> = {};
   let existingPageCount = 0;
   let expandedNotes = new Set<string>();
+  let selectedPageIds = new Set<string>();
+  let searchQuery = "";
+  let filterMode: OutlineFilterMode = "all";
   let undoStack: OutlineDocumentData[] = [];
   let redoStack: OutlineDocumentData[] = [];
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let busy = false;
+  let cancelGenerationRequested = false;
   let loadVersion = 0;
+  let draggedNodeId: string | null = null;
+  let activePopover: HTMLElement | null = null;
 
   host.replaceChildren();
   host.classList.add("outline-editor-root");
+
+  function closePopover(): void {
+    if (activePopover) {
+      activePopover.remove();
+      activePopover = null;
+    }
+  }
+
+  document.addEventListener("pointerdown", (event) => {
+    if (!activePopover) return;
+    const target = event.target as Node | null;
+    if (target && !activePopover.contains(target)) {
+      closePopover();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && activePopover) closePopover();
+  });
+
+  function openActionPopover(
+    anchor: HTMLElement,
+    groups: Array<Array<MenuItemSpec>>,
+    menuId?: string,
+  ): void {
+    const wasSame = activePopover && menuId && activePopover.id === menuId;
+    closePopover();
+    if (wasSame) return;
+
+    const menu = document.createElement("div");
+    menu.className = "outline-popover-menu";
+    menu.setAttribute("role", "menu");
+    if (menuId) menu.id = menuId;
+
+    groups.forEach((group, gIdx) => {
+      const visibleItems = group.filter(Boolean);
+      if (visibleItems.length === 0) return;
+      if (gIdx > 0 && menu.childElementCount > 0) {
+        const sep = document.createElement("div");
+        sep.className = "outline-popover-sep";
+        menu.append(sep);
+      }
+      for (const spec of visibleItems) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `outline-popover-item${spec.danger ? " is-danger" : ""}`;
+        btn.setAttribute("role", "menuitem");
+        if (spec.id) btn.id = spec.id;
+        btn.disabled = Boolean(spec.disabled);
+        const prefix = spec.checked !== undefined ? (spec.checked ? "✓ " : "　 ") : "";
+        btn.textContent = `${prefix}${spec.label}`;
+        btn.onclick = () => {
+          closePopover();
+          spec.onSelect();
+        };
+        menu.append(btn);
+      }
+    });
+
+    document.body.append(menu);
+    activePopover = menu;
+
+    const rect = anchor.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const left = Math.min(
+      Math.max(8, rect.right - menuRect.width),
+      window.innerWidth - menuRect.width - 8,
+    );
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const top =
+      spaceBelow >= menuRect.height + 8 || spaceBelow >= rect.top
+        ? rect.bottom + 4
+        : Math.max(8, rect.top - menuRect.height - 4);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
 
   // Empty state (when no workspace folder is open)
   const emptyView = document.createElement("section");
@@ -200,7 +187,7 @@ export function setupOutlineEditor(
   const emptyDesc = document.createElement("p");
   emptyDesc.className = "muted";
   emptyDesc.textContent =
-    "プロジェクト全体の章・ページ構成から、各ページの見出し・書くべき要点までを階層構造で整理し、AIでマニュアル原稿を自動生成できます。";
+    "章・ページ構成から見出し・要点までを整理し、AIでマニュアル原稿を生成できます。";
   const emptyOpenBtn = document.createElement("button");
   emptyOpenBtn.type = "button";
   emptyOpenBtn.className = "primary";
@@ -213,24 +200,20 @@ export function setupOutlineEditor(
   workspaceView.className = "outline-workspace-view";
   workspaceView.hidden = true;
 
-  // Header & Top Toolbar
+  // Compact 2-row Topbar
   const topBar = document.createElement("div");
   topBar.className = "outline-topbar";
 
+  // Row 1: Title + Essential Primary Controls + Tools Menu
   const titleRow = document.createElement("div");
   titleRow.className = "outline-title-row";
 
-  const titleLabel = document.createElement("label");
-  titleLabel.className = "outline-doc-title-field";
-  const titleSpan = document.createElement("span");
-  titleSpan.className = "outline-field-caption";
-  titleSpan.textContent = "マニュアル名";
   const titleInput = document.createElement("input");
   titleInput.id = "outline-doc-title";
   titleInput.type = "text";
+  titleInput.className = "outline-doc-title-input";
   titleInput.placeholder = "マニュアル全体のタイトル";
   titleInput.setAttribute("aria-label", "マニュアル全体のタイトル");
-  titleLabel.append(titleSpan, titleInput);
 
   const metaCluster = document.createElement("div");
   metaCluster.className = "outline-meta-cluster";
@@ -242,120 +225,217 @@ export function setupOutlineEditor(
   saveStateBadge.setAttribute("aria-live", "polite");
   saveStateBadge.textContent = "準備完了";
 
+  const cancelGenBtn = document.createElement("button");
+  cancelGenBtn.id = "outline-cancel-gen-btn";
+  cancelGenBtn.type = "button";
+  cancelGenBtn.className = "outline-cancel-gen-btn";
+  cancelGenBtn.textContent = "生成を中断";
+  cancelGenBtn.hidden = true;
+  cancelGenBtn.onclick = () => {
+    cancelGenerationRequested = true;
+    cancelGenBtn.disabled = true;
+    saveStateBadge.textContent = "現在のページ完了後に中断します…";
+  };
+
   const retrySaveBtn = document.createElement("button");
   retrySaveBtn.type = "button";
   retrySaveBtn.textContent = "再試行";
   retrySaveBtn.hidden = true;
 
-  const syncNavLabel = document.createElement("label");
-  syncNavLabel.className = "setting-checkbox outline-sync-nav-toggle";
-  const syncNavCheck = document.createElement("input");
-  syncNavCheck.id = "outline-sync-nav-check";
-  syncNavCheck.type = "checkbox";
-  syncNavCheck.checked = true;
-  const syncNavText = document.createElement("span");
-  syncNavText.textContent = "公開目次(nav)と同期";
-  syncNavLabel.append(syncNavCheck, syncNavText);
-
-  const saveNowBtn = document.createElement("button");
-  saveNowBtn.id = "outline-save-btn";
-  saveNowBtn.type = "button";
-  saveNowBtn.textContent = "アウトラインを保存";
-
-  metaCluster.append(saveStateBadge, retrySaveBtn, syncNavLabel, saveNowBtn);
-  titleRow.append(titleLabel, metaCluster);
-
-  // Action Toolbar
-  const actionRow = document.createElement("div");
-  actionRow.className = "outline-action-row";
-
-  const buildGroup = document.createElement("div");
-  buildGroup.className = "outline-btn-group";
-
-  const addPageBtn = document.createElement("button");
-  addPageBtn.id = "outline-add-page-btn";
-  addPageBtn.type = "button";
-  addPageBtn.textContent = "＋ ページ追加";
-  addPageBtn.title = "新しい原稿ページ項目を追加します";
-
-  const addSectionBtn = document.createElement("button");
-  addSectionBtn.id = "outline-add-section-btn";
-  addSectionBtn.type = "button";
-  addSectionBtn.textContent = "＋ 章グループ";
-  addSectionBtn.title = "複数ページを束ねる章（セクション）を追加します";
-
   const undoOutlineBtn = document.createElement("button");
   undoOutlineBtn.id = "outline-undo-btn";
   undoOutlineBtn.type = "button";
-  undoOutlineBtn.textContent = "↶ 戻す";
-  undoOutlineBtn.title = "アウトライン操作を元に戻す (Ctrl/Cmd+Z)";
+  undoOutlineBtn.className = "outline-compact-icon-btn";
+  undoOutlineBtn.textContent = "↶";
+  undoOutlineBtn.title = "元に戻す (Ctrl/Cmd+Z)";
+  undoOutlineBtn.setAttribute("aria-label", "元に戻す");
   undoOutlineBtn.disabled = true;
 
   const redoOutlineBtn = document.createElement("button");
   redoOutlineBtn.id = "outline-redo-btn";
   redoOutlineBtn.type = "button";
-  redoOutlineBtn.textContent = "↷ やり直す";
-  redoOutlineBtn.title = "アウトライン操作をやり直す (Ctrl/Cmd+Shift+Z)";
+  redoOutlineBtn.className = "outline-compact-icon-btn";
+  redoOutlineBtn.textContent = "↷";
+  redoOutlineBtn.title = "やり直す (Ctrl/Cmd+Shift+Z)";
+  redoOutlineBtn.setAttribute("aria-label", "やり直す");
   redoOutlineBtn.disabled = true;
 
-  const foldAllBtn = document.createElement("button");
-  foldAllBtn.type = "button";
-  foldAllBtn.textContent = "すべて折りたたむ";
+  const addPageBtn = document.createElement("button");
+  addPageBtn.id = "outline-add-page-btn";
+  addPageBtn.type = "button";
+  addPageBtn.textContent = "＋ ページ";
+  addPageBtn.title = "新しい原稿ページ項目を追加";
 
-  const expandAllBtn = document.createElement("button");
-  expandAllBtn.type = "button";
-  expandAllBtn.textContent = "すべて展開";
+  const toolsMenuBtn = document.createElement("button");
+  toolsMenuBtn.id = "outline-tools-menu-btn";
+  toolsMenuBtn.type = "button";
+  toolsMenuBtn.textContent = "ツール ▾";
+  toolsMenuBtn.title = "章追加・AIたたき台・構成レビュー・テンプレート・原稿取込・Markdown入出力";
 
-  buildGroup.append(addPageBtn, addSectionBtn, undoOutlineBtn, redoOutlineBtn, foldAllBtn, expandAllBtn);
-
-  const generateGroup = document.createElement("div");
-  generateGroup.className = "outline-btn-group outline-generate-group";
-
-  const aiSuggestBtn = document.createElement("button");
-  aiSuggestBtn.id = "outline-ai-suggest-btn";
-  aiSuggestBtn.type = "button";
-  aiSuggestBtn.textContent = "AIでアウトライン作成…";
-  aiSuggestBtn.title = "プロジェクト情報と要望からAIが章・ページ・見出し構成を提案します";
-
-  const importExistingBtn = document.createElement("button");
-  importExistingBtn.id = "outline-import-existing-btn";
-  importExistingBtn.type = "button";
-  importExistingBtn.textContent = "既存原稿から取り込む";
-  importExistingBtn.title = "現在のMarkdown原稿の見出し階層をアウトラインへ取り込みます";
-
-  const starterTemplateBtn = document.createElement("button");
-  starterTemplateBtn.id = "outline-template-btn";
-  starterTemplateBtn.type = "button";
-  starterTemplateBtn.textContent = "定番テンプレート";
-  starterTemplateBtn.title = "AI設定なしですぐ使える標準的な4ページ構成を作成します";
-
-  const skeletonGenerateBtn = document.createElement("button");
-  skeletonGenerateBtn.id = "outline-generate-skeleton-btn";
-  skeletonGenerateBtn.type = "button";
-  skeletonGenerateBtn.textContent = "見出し骨格を出力";
-  skeletonGenerateBtn.title = "AIを使わず、現在のアウトラインからMarkdown見出しと要点を出力します";
+  const saveNowBtn = document.createElement("button");
+  saveNowBtn.id = "outline-save-btn";
+  saveNowBtn.type = "button";
+  saveNowBtn.textContent = "保存";
+  saveNowBtn.title = "アウトラインを保存（設定に応じて公開目次も同期）";
 
   const aiGenerateAllBtn = document.createElement("button");
   aiGenerateAllBtn.id = "outline-generate-all-btn";
   aiGenerateAllBtn.type = "button";
   aiGenerateAllBtn.className = "primary";
-  aiGenerateAllBtn.textContent = "AIでマニュアルを生成…";
+  aiGenerateAllBtn.textContent = "AIで生成…";
   aiGenerateAllBtn.title = "アウトラインを元にAIが各ページのMarkdown原稿を自動生成します";
 
-  generateGroup.append(
-    aiSuggestBtn,
-    importExistingBtn,
-    starterTemplateBtn,
-    skeletonGenerateBtn,
+  let syncNavEnabled = true;
+
+  toolsMenuBtn.onclick = () => {
+    openActionPopover(
+      toolsMenuBtn,
+      [
+        [
+          {
+            id: "outline-add-section-btn",
+            label: "＋ 章グループを追加",
+            disabled: busy,
+            onSelect: () => addTopNode("section"),
+          },
+          {
+            id: "outline-ai-suggest-btn",
+            label: "AIでたたき台を作成…",
+            disabled: busy,
+            onSelect: () => openAiSuggestDialog(),
+          },
+          {
+            id: "outline-ai-review-btn",
+            label: "AI構成レビュー…",
+            disabled: busy || doc.nodes.length === 0,
+            onSelect: () => void runAiOutlineReview(),
+          },
+        ],
+        [
+          {
+            id: "outline-import-existing-btn",
+            label: "既存原稿から取り込む",
+            disabled: busy,
+            onSelect: () => void handleImportExisting(),
+          },
+          {
+            id: "outline-template-btn",
+            label: "定番テンプレート…",
+            disabled: busy,
+            onSelect: () => openTemplateDialog(),
+          },
+          {
+            id: "outline-generate-skeleton-btn",
+            label: "見出し骨格を出力（AI不要）",
+            disabled: busy || doc.nodes.length === 0,
+            onSelect: () => void runManuscriptGeneration("all", undefined, false),
+          },
+          {
+            id: "outline-md-io-btn",
+            label: "Markdown 入出力…",
+            disabled: busy,
+            onSelect: () => openMarkdownIoDialog(),
+          },
+        ],
+        [
+          {
+            label: "すべて折りたたむ",
+            onSelect: () => setAllCollapsed(true),
+          },
+          {
+            label: "すべて展開",
+            onSelect: () => setAllCollapsed(false),
+          },
+          {
+            id: "outline-sync-nav-toggle",
+            label: "保存時に公開目次(nav)と同期",
+            checked: syncNavEnabled,
+            onSelect: () => {
+              syncNavEnabled = !syncNavEnabled;
+              options.reportStatus(
+                syncNavEnabled
+                  ? "保存時に公開目次(nav)と同期します。"
+                  : "保存時の公開目次(nav)同期をオフにしました。",
+              );
+            },
+          },
+        ],
+      ],
+      "outline-tools-popover",
+    );
+  };
+
+  metaCluster.append(
+    saveStateBadge,
+    cancelGenBtn,
+    retrySaveBtn,
+    undoOutlineBtn,
+    redoOutlineBtn,
+    addPageBtn,
+    toolsMenuBtn,
+    saveNowBtn,
     aiGenerateAllBtn,
   );
+  titleRow.append(titleInput, metaCluster);
 
-  actionRow.append(buildGroup, generateGroup);
+  // Row 2: Slim Search, Filter & Progress Bar
+  const filterRow = document.createElement("div");
+  filterRow.className = "outline-filter-row";
 
-  const shortcutHint = document.createElement("p");
-  shortcutHint.className = "muted outline-shortcut-hint";
-  shortcutHint.textContent =
-    "Enter: 次の項目を追加 / Tab: 1段下げる（インデント） / Shift+Tab: 1段上げる / Alt+↑↓: 並び替え / ↑↓: 項目間移動";
+  const searchInput = document.createElement("input");
+  searchInput.id = "outline-search-input";
+  searchInput.type = "search";
+  searchInput.className = "outline-search-input";
+  searchInput.placeholder = "絞り込み検索…";
+  searchInput.setAttribute("aria-label", "アウトライン項目を検索");
+  searchInput.oninput = () => {
+    searchQuery = searchInput.value;
+    renderTree();
+  };
+
+  const filterSelect = document.createElement("select");
+  filterSelect.id = "outline-filter-select";
+  filterSelect.className = "outline-filter-select";
+  filterSelect.setAttribute("aria-label", "アウトライン表示フィルター");
+  const filterOptions: Array<[OutlineFilterMode, string]> = [
+    ["all", "すべて"],
+    ["missing", "原稿未作成"],
+    ["drift", "見出しのずれ"],
+    ["todo", "未着手"],
+    ["draft", "下書き"],
+    ["review", "レビュー中"],
+    ["done", "完了"],
+  ];
+  for (const [val, label] of filterOptions) filterSelect.add(new Option(label, val));
+  filterSelect.onchange = () => {
+    filterMode = filterSelect.value as OutlineFilterMode;
+    renderTree();
+  };
+
+  const progressSummaryEl = document.createElement("div");
+  progressSummaryEl.id = "outline-progress-summary";
+  progressSummaryEl.className = "outline-progress-summary";
+
+  const helpBtn = document.createElement("button");
+  helpBtn.type = "button";
+  helpBtn.className = "outline-compact-icon-btn";
+  helpBtn.textContent = "?";
+  helpBtn.title =
+    "操作ヒント: ドラッグ＆ドロップで移動 / Enter: 次項目追加 / Tab・Shift+Tab: 階層変更 / Alt+↑↓: 並び替え / ↑↓: 項目間移動";
+  helpBtn.setAttribute("aria-label", "アウトラインのキーボード操作ヒント");
+  helpBtn.onclick = () => {
+    options.reportStatus(
+      "Enter: 次項目追加 / Tab・Shift+Tab: 階層変更 / Alt+↑↓: 並び替え / ドラッグ＆ドロップ: 章・ページ跨ぎ移動",
+    );
+  };
+
+  filterRow.append(searchInput, filterSelect, progressSummaryEl, helpBtn);
+
+  // Orphan pages banner (only visible when unmanaged files exist)
+  const orphanBanner = document.createElement("details");
+  orphanBanner.id = "outline-orphan-banner";
+  orphanBanner.className = "outline-orphan-banner";
+  orphanBanner.hidden = true;
 
   // Recovery / Feedback Banner inside panel
   const recoveryBar = document.createElement("div");
@@ -364,7 +444,7 @@ export function setupOutlineEditor(
   recoveryBar.hidden = true;
   recoveryBar.setAttribute("role", "alert");
 
-  topBar.append(titleRow, actionRow, shortcutHint, recoveryBar);
+  topBar.append(titleRow, filterRow, orphanBanner, recoveryBar);
 
   // Tree Canvas
   const treeContainer = document.createElement("div");
@@ -409,26 +489,16 @@ export function setupOutlineEditor(
     recoveryBar.hidden = false;
   }
 
-  function setBusyState(nextBusy: boolean, progressText?: string): void {
+  function setBusyState(nextBusy: boolean, progressText?: string, cancellable = false): void {
     busy = nextBusy;
     addPageBtn.disabled = nextBusy;
-    addSectionBtn.disabled = nextBusy;
-    aiSuggestBtn.disabled = nextBusy;
-    importExistingBtn.disabled = nextBusy;
-    starterTemplateBtn.disabled = nextBusy;
-    skeletonGenerateBtn.disabled = nextBusy || doc.nodes.length === 0;
+    toolsMenuBtn.disabled = nextBusy;
     aiGenerateAllBtn.disabled = nextBusy || doc.nodes.length === 0;
     saveNowBtn.disabled = nextBusy;
     undoOutlineBtn.disabled = nextBusy || undoStack.length === 0;
     redoOutlineBtn.disabled = nextBusy || redoStack.length === 0;
-    treeContainer.querySelectorAll<HTMLButtonElement>("button.outline-row-btn").forEach((btn) => {
-      if (btn.getAttribute("aria-label") === "階層を1段上げる") {
-        const item = btn.closest<HTMLElement>(".outline-node-item");
-        btn.disabled = nextBusy || item?.dataset.depth === "0";
-      } else if (!btn.hasAttribute("aria-expanded")) {
-        btn.disabled = nextBusy;
-      }
-    });
+    cancelGenBtn.hidden = !(nextBusy && cancellable);
+    cancelGenBtn.disabled = false;
     if (progressText) {
       saveStateBadge.textContent = progressText;
     }
@@ -445,7 +515,7 @@ export function setupOutlineEditor(
   function scheduleAutoSave(): void {
     if (saveTimer) clearTimeout(saveTimer);
     retrySaveBtn.hidden = true;
-    saveStateBadge.textContent = "未保存の変更あり…";
+    saveStateBadge.textContent = "未保存…";
     const targetRoot = options.getProjectRoot();
     const snapshot = cloneDoc(doc);
     saveTimer = setTimeout(() => {
@@ -480,12 +550,14 @@ export function setupOutlineEditor(
       if (parsed.page_states) pageStates = parsed.page_states;
       saveStateBadge.textContent =
         syncNav && parsed.synced_nav_count
-          ? `保存済み（公開目次 ${parsed.synced_nav_count} ページ同期）`
+          ? `保存済み（目次 ${parsed.synced_nav_count}頁同期）`
           : "自動保存済み";
+      renderOrphanBanner();
+      renderProgressSummary();
       return true;
     } catch (error) {
       if (targetRoot !== options.getProjectRoot()) return false;
-      saveStateBadge.textContent = "保存に失敗しました";
+      saveStateBadge.textContent = "保存失敗";
       retrySaveBtn.hidden = false;
       retrySaveBtn.onclick = () => {
         void persistOutline(targetRoot, cloneDoc(doc), syncNav);
@@ -515,19 +587,120 @@ export function setupOutlineEditor(
     }
   }
 
+  function renderProgressSummary(): void {
+    const s = computeProgressSummary(doc.nodes, pageStates);
+    progressSummaryEl.replaceChildren();
+    if (s.totalPages === 0) return;
+    const pct = Math.round((s.donePages / s.totalPages) * 100);
+    const barWrap = document.createElement("div");
+    barWrap.className = "outline-progress-bar";
+    barWrap.title = `完了率 ${pct}%（完了 ${s.donePages} / ${s.totalPages}頁）`;
+    const fill = document.createElement("div");
+    fill.className = "outline-progress-fill";
+    fill.style.width = `${pct}%`;
+    barWrap.append(fill);
+
+    const text = document.createElement("span");
+    text.className = "outline-progress-text";
+    text.textContent = `${s.donePages}/${s.totalPages} 完了`;
+    text.title = `全${s.totalPages}頁（完了:${s.donePages} / レビュー:${s.reviewPages} / 下書き:${s.draftPages} / 未着手:${s.todoPages}）`;
+    progressSummaryEl.append(barWrap, text);
+  }
+
+  function renderOrphanBanner(): void {
+    const orphans = collectOrphanPages(doc.nodes, pageStates);
+    if (orphans.length === 0) {
+      orphanBanner.hidden = true;
+      orphanBanner.replaceChildren();
+      return;
+    }
+    orphanBanner.hidden = false;
+    orphanBanner.replaceChildren();
+    const summary = document.createElement("summary");
+    summary.textContent = `未登録の原稿が ${orphans.length} 件あります`;
+    const list = document.createElement("div");
+    list.className = "outline-orphan-list";
+    for (const item of orphans) {
+      const row = document.createElement("div");
+      row.className = "outline-orphan-row";
+      const label = document.createElement("span");
+      label.textContent = `${item.info.title || item.page} (${item.page})`;
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "outline-row-btn";
+      addBtn.textContent = "＋ 追加";
+      addBtn.onclick = () => void addOrphanPageToOutline(item.page, item.info.title);
+      row.append(label, addBtn);
+      list.append(row);
+    }
+    if (orphans.length > 1) {
+      const addAllBtn = document.createElement("button");
+      addAllBtn.type = "button";
+      addAllBtn.className = "outline-row-btn primary";
+      addAllBtn.textContent = `すべて追加（${orphans.length}件）`;
+      addAllBtn.onclick = () => {
+        void (async () => {
+          for (const item of orphans) {
+            await addOrphanPageToOutline(item.page, item.info.title);
+          }
+        })();
+      };
+      list.append(addAllBtn);
+    }
+    orphanBanner.append(summary, list);
+  }
+
+  async function addOrphanPageToOutline(pageRel: string, fallbackTitle: string): Promise<void> {
+    const root = options.getProjectRoot();
+    if (!root || busy) return;
+    try {
+      const raw = await options.rpc("outline-import-page", { page: pageRel }, root);
+      if (root !== options.getProjectRoot()) return;
+      const parsed = JSON.parse(raw) as {
+        page: string;
+        title: string;
+        children: OutlineNodeItem[];
+        page_states?: Record<string, PageStateInfo>;
+      };
+      pushUndoSnapshot();
+      doc.nodes.push({
+        id: createNodeId(),
+        title: parsed.title || fallbackTitle || pageRel,
+        note: "",
+        kind: "page",
+        page: parsed.page,
+        status: "draft",
+        children: cloneNodes(parsed.children),
+      });
+      if (parsed.page_states) pageStates = parsed.page_states;
+      scheduleAutoSave();
+      renderTree();
+      options.reportStatus(`${pageRel} をアウトラインに追加しました。`);
+    } catch (error) {
+      options.reportStatus(formatErr(error), true);
+    }
+  }
+
   function updateToolbarCounts(): void {
     const pagesCount = countPages(doc.nodes);
-    skeletonGenerateBtn.disabled = busy || doc.nodes.length === 0;
+    const selectedCount = collectPageNodes(doc.nodes).filter((n) => selectedPageIds.has(n.id)).length;
     aiGenerateAllBtn.disabled = busy || doc.nodes.length === 0;
     aiGenerateAllBtn.textContent =
-      pagesCount > 0 ? `AIでマニュアルを生成（${pagesCount}ページ）…` : "AIでマニュアルを生成…";
+      selectedCount > 0
+        ? `AIで生成（選択${selectedCount}頁）…`
+        : pagesCount > 0
+          ? `AIで生成（${pagesCount}頁）…`
+          : "AIで生成…";
     undoOutlineBtn.disabled = busy || undoStack.length === 0;
     redoOutlineBtn.disabled = busy || redoStack.length === 0;
+    renderProgressSummary();
+    renderOrphanBanner();
   }
 
   const headingChecks: Array<() => void> = [];
 
   function renderTree(): void {
+    closePopover();
     updateToolbarCounts();
     headingChecks.length = 0;
     treeContainer.replaceChildren();
@@ -540,24 +713,24 @@ export function setupOutlineEditor(
       const p = document.createElement("p");
       p.className = "muted";
       p.textContent =
-        "白紙から項目を追加して考えを組み立てるか、AIによるたたき台作成・定番テンプレート・既存原稿からの取り込みで始められます。";
+        "ページを追加して書き始めるか、AIたたき台・テンプレート・既存原稿の取り込みから始められます。";
       const btns = document.createElement("div");
       btns.className = "actions";
 
       const startBlank = document.createElement("button");
       startBlank.type = "button";
       startBlank.className = "primary";
-      startBlank.textContent = "＋ 最初のページ項目を追加";
+      startBlank.textContent = "＋ 最初のページを追加";
       startBlank.onclick = () => addTopNode("page");
 
       const startTemplate = document.createElement("button");
       startTemplate.type = "button";
-      startTemplate.textContent = "定番テンプレートで始める（AI不要）";
-      startTemplate.onclick = () => void applyStarterTemplate();
+      startTemplate.textContent = "テンプレートで始める";
+      startTemplate.onclick = () => openTemplateDialog();
 
       const startAi = document.createElement("button");
       startAi.type = "button";
-      startAi.textContent = "AIでアウトラインたたき台を作成…";
+      startAi.textContent = "AIでたたき台を作成…";
       startAi.onclick = () => openAiSuggestDialog();
 
       btns.append(startBlank, startTemplate, startAi);
@@ -565,7 +738,7 @@ export function setupOutlineEditor(
       if (existingPageCount > 0) {
         const startImport = document.createElement("button");
         startImport.type = "button";
-        startImport.textContent = `既存の原稿（${existingPageCount}件）から取り込む`;
+        startImport.textContent = `既存原稿（${existingPageCount}件）から取り込む`;
         startImport.onclick = () => void handleImportExisting();
         btns.append(startImport);
       }
@@ -575,34 +748,127 @@ export function setupOutlineEditor(
       return;
     }
 
+    const duplicatePages = collectDuplicatePages(doc.nodes);
+    const hasActiveFilter = Boolean(searchQuery.trim()) || filterMode !== "all";
+    const visibleTopNodes = hasActiveFilter
+      ? doc.nodes.filter((node) => nodeMatchesFilter(node, searchQuery, filterMode, pageStates))
+      : doc.nodes;
+
+    if (visibleTopNodes.length === 0) {
+      const emptyFilter = document.createElement("p");
+      emptyFilter.className = "muted outline-filter-empty";
+      emptyFilter.textContent = "条件に一致する項目がありません。";
+      treeContainer.append(emptyFilter);
+      return;
+    }
+
     const rootList = document.createElement("div");
     rootList.className = "outline-node-list outline-root-list";
-    doc.nodes.forEach((node) => {
-      rootList.append(renderNodeElement(node, 0, false));
+    visibleTopNodes.forEach((node) => {
+      rootList.append(renderNodeElement(node, 0, false, null, duplicatePages));
     });
     treeContainer.append(rootList);
+  }
+
+  function clearDropIndicators(): void {
+    treeContainer
+      .querySelectorAll(".is-drop-before, .is-drop-inside, .is-drop-after, .is-dragging")
+      .forEach((el) =>
+        el.classList.remove("is-drop-before", "is-drop-inside", "is-drop-after", "is-dragging"),
+      );
+  }
+
+  function kindBadgeLabel(node: OutlineNodeItem, depth: number, insidePage: boolean): string {
+    if (node.kind === "page") return "ページ";
+    if (node.kind === "section") return "章";
+    if (node.kind === "point") return "要点";
+    return insidePage ? `H${Math.min(depth + 1, 6)}` : "見出し";
   }
 
   function renderNodeElement(
     node: OutlineNodeItem,
     depth: number,
     insidePage: boolean,
+    ownerPagePath: string | null,
+    duplicatePages: Set<string>,
   ): HTMLElement {
     const wrapper = document.createElement("div");
-    wrapper.className = `outline-node-item kind-${node.kind}`;
+    wrapper.className = `outline-node-item kind-${node.kind}${selectedPageIds.has(node.id) ? " is-selected" : ""}`;
     wrapper.dataset.nodeId = node.id;
     wrapper.dataset.depth = String(depth);
 
     const row = document.createElement("div");
     row.className = "outline-node-row";
+    row.draggable = !busy;
 
-    // Collapse / Bullet toggle
+    // Drag & Drop handlers
+    row.ondragstart = (event) => {
+      if (busy) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) {
+        event.preventDefault();
+        return;
+      }
+      draggedNodeId = node.id;
+      row.classList.add("is-dragging");
+      event.dataTransfer?.setData("application/x-munin-outline-node", node.id);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+    };
+    row.ondragover = (event) => {
+      if (!draggedNodeId || draggedNodeId === node.id) return;
+      event.preventDefault();
+      const rect = row.getBoundingClientRect();
+      const ratio = (event.clientY - rect.top) / Math.max(rect.height, 1);
+      row.classList.remove("is-drop-before", "is-drop-inside", "is-drop-after");
+      if (ratio < 0.28) row.classList.add("is-drop-before");
+      else if (ratio > 0.72) row.classList.add("is-drop-after");
+      else row.classList.add("is-drop-inside");
+    };
+    row.ondragleave = () => {
+      row.classList.remove("is-drop-before", "is-drop-inside", "is-drop-after");
+    };
+    row.ondrop = (event) => {
+      event.preventDefault();
+      const sourceId =
+        event.dataTransfer?.getData("application/x-munin-outline-node") || draggedNodeId;
+      const pos: "before" | "inside" | "after" = row.classList.contains("is-drop-before")
+        ? "before"
+        : row.classList.contains("is-drop-after")
+          ? "after"
+          : "inside";
+      clearDropIndicators();
+      draggedNodeId = null;
+      if (!sourceId || sourceId === node.id) return;
+      pushUndoSnapshot();
+      const moved = moveNodeRelative(doc.nodes, sourceId, node.id, pos);
+      if (!moved) {
+        undoStack.pop();
+        return;
+      }
+      scheduleAutoSave();
+      renderTree();
+      focusNodeInput(sourceId);
+      options.reportStatus("アウトライン項目を移動しました。");
+    };
+    row.ondragend = () => {
+      draggedNodeId = null;
+      clearDropIndicators();
+    };
+
+    // Subtle drag handle
+    const dragHandle = document.createElement("span");
+    dragHandle.className = "outline-drag-handle";
+    dragHandle.textContent = "⋮⋮";
+    dragHandle.title = "ドラッグして移動";
+    dragHandle.setAttribute("aria-hidden", "true");
+
+    // Collapse toggle
     const foldBtn = document.createElement("button");
     foldBtn.type = "button";
     foldBtn.className = "outline-fold-btn";
     if (node.children.length > 0) {
       foldBtn.textContent = node.collapsed ? "▸" : "▾";
-      foldBtn.title = node.collapsed ? "子項目を展開" : "子項目を折りたたむ";
+      foldBtn.title = node.collapsed ? "展開" : "折りたたむ";
       foldBtn.setAttribute("aria-label", foldBtn.title);
       foldBtn.onclick = () => {
         node.collapsed = !node.collapsed;
@@ -610,46 +876,50 @@ export function setupOutlineEditor(
         renderTree();
       };
     } else {
-      foldBtn.textContent = node.kind === "point" ? "•" : "◦";
+      foldBtn.textContent = node.kind === "point" ? "•" : "·";
       foldBtn.disabled = true;
       foldBtn.tabIndex = -1;
       foldBtn.setAttribute("aria-hidden", "true");
     }
 
-    // Kind selector
-    const kindSelect = document.createElement("select");
-    kindSelect.className = `outline-kind-select kind-${node.kind}`;
-    kindSelect.setAttribute("aria-label", "項目の種類");
-    const allowedKinds: Array<[OutlineNodeKind, string]> = insidePage
-      ? [
-          ["heading", `見出し (H${Math.min(depth + 1, 6)})`],
-          ["point", "要点メモ"],
-        ]
-      : [
-          ["page", "ページ"],
-          ["section", "章グループ"],
-          ["heading", "見出し"],
-        ];
-    for (const [val, label] of allowedKinds) {
-      kindSelect.add(new Option(label, val));
-    }
-    if (!allowedKinds.some(([k]) => k === node.kind)) {
-      kindSelect.add(new Option(node.kind, node.kind));
-    }
-    kindSelect.value = node.kind;
-    kindSelect.onchange = () => {
-      pushUndoSnapshot();
-      const nextKind = kindSelect.value as OutlineNodeKind;
-      node.kind = nextKind;
-      if (nextKind === "page") {
-        if (!node.page) node.page = suggestPagePath(node.title, doc.nodes);
-        for (const child of node.children) sanitizeSubtreeInsidePage(child);
-      } else {
-        delete node.page;
-      }
-      scheduleAutoSave();
-      renderTree();
-      focusNodeInput(node.id);
+    // Compact clickable Kind Pill (click cycles or opens quick kind menu)
+    const kindPill = document.createElement("button");
+    kindPill.type = "button";
+    kindPill.className = `outline-kind-pill kind-${node.kind}`;
+    kindPill.textContent = kindBadgeLabel(node, depth, insidePage);
+    kindPill.title = "クリックして項目の種類を変更";
+    kindPill.onclick = () => {
+      const allowedKinds: Array<[OutlineNodeKind, string]> = insidePage
+        ? [
+            ["heading", `見出し (H${Math.min(depth + 1, 6)})`],
+            ["point", "要点メモ"],
+          ]
+        : [
+            ["page", "ページ"],
+            ["section", "章グループ"],
+            ["heading", "見出し"],
+          ];
+      openActionPopover(kindPill, [
+        allowedKinds.map(([val, label]) => ({
+          label,
+          checked: node.kind === val,
+          onSelect: () => {
+            if (node.kind === val) return;
+            pushUndoSnapshot();
+            node.kind = val;
+            if (val === "page") {
+              if (!node.page) node.page = suggestPagePath(node.title, doc.nodes);
+              for (const child of node.children) sanitizeSubtreeInsidePage(child);
+            } else {
+              delete node.page;
+              selectedPageIds.delete(node.id);
+            }
+            scheduleAutoSave();
+            renderTree();
+            focusNodeInput(node.id);
+          },
+        })),
+      ]);
     };
 
     // Title Input
@@ -660,11 +930,11 @@ export function setupOutlineEditor(
     titleField.value = node.title;
     titleField.placeholder =
       node.kind === "page"
-        ? "ページのタイトル（例：導入とクイックスタート）"
+        ? "ページタイトル"
         : node.kind === "section"
           ? "章グループ名"
           : node.kind === "point"
-            ? "書くべき要点・手順・注意事項"
+            ? "要点・注意事項"
             : "見出しタイトル";
     titleField.setAttribute("aria-label", `${node.kind}のタイトル`);
     titleField.oninput = () => {
@@ -674,145 +944,266 @@ export function setupOutlineEditor(
     };
     titleField.onkeydown = (event) => handleNodeTitleKeydown(event, node);
 
-    row.append(foldBtn, kindSelect, titleField);
+    row.append(dragHandle, foldBtn, kindPill, titleField);
 
-    // Page path input & existing file status badge when kind === "page"
+    // Page-specific compact metadata (path + status pill + existing badge)
+    const cleanPageKey = node.kind === "page" ? (node.page || "").replace(/^\/+/, "") : "";
     if (node.kind === "page") {
       const pagePathInput = document.createElement("input");
       pagePathInput.type = "text";
       pagePathInput.className = "outline-page-path-input";
       pagePathInput.value = node.page || "";
       pagePathInput.placeholder = "index.md";
-      pagePathInput.title = "出力先のMarkdownファイルパス（docs相対）";
+      pagePathInput.title = "ファイルパス（docs相対）";
       pagePathInput.setAttribute("aria-label", `${node.title || "ページ"}のファイルパス`);
       pagePathInput.onchange = () => {
-        pushUndoSnapshot();
-        const val = pagePathInput.value.trim().replace(/\\/g, "/");
-        node.page = val
-          ? val.toLowerCase().endsWith(".md")
-            ? val
-            : `${val}.md`
-          : suggestPagePath(node.title, doc.nodes);
-        scheduleAutoSave();
-        renderTree();
-      };
+        void (async () => {
+          const prevPath = (node.page || "").replace(/^\/+/, "");
+          const val = pagePathInput.value.trim().replace(/\\/g, "/");
+          const nextPath = val
+            ? val.toLowerCase().endsWith(".md")
+              ? val
+              : `${val}.md`
+            : suggestPagePath(node.title, doc.nodes);
+          if (prevPath === nextPath) return;
 
-      const cleanPageKey = (node.page || "").replace(/^\/+/, "");
+          if (prevPath && pageStates[prevPath]?.exists && options.moveExistingPageFile) {
+            const shouldMove = await confirmAction(
+              `既存の原稿ファイル「${prevPath}」を「${nextPath}」へ移動し、関連するMarkdownリンクも自動更新しますか？\n（「キャンセル」を選ぶとファイルは移動せず、アウトラインのパスのみ変更します）`,
+              "ファイルも移動する",
+            );
+            if (shouldMove) {
+              try {
+                const moved = await options.moveExistingPageFile(prevPath, nextPath);
+                if (!moved) {
+                  pagePathInput.value = prevPath;
+                  return;
+                }
+              } catch (error) {
+                options.reportStatus(`ファイル移動に失敗しました: ${formatErr(error)}`, true);
+                pagePathInput.value = prevPath;
+                return;
+              }
+            }
+          }
+
+          pushUndoSnapshot();
+          node.page = nextPath;
+          scheduleAutoSave();
+          renderTree();
+        })();
+      };
+      row.append(pagePathInput);
+
+      if (cleanPageKey && duplicatePages.has(cleanPageKey.toLowerCase())) {
+        const dupBadge = document.createElement("span");
+        dupBadge.className = "outline-page-status-badge is-duplicate";
+        dupBadge.textContent = "重複";
+        dupBadge.title = "別のページ項目と同じファイルパスが設定されています。";
+        row.append(dupBadge);
+      }
+
+      if (node.status) {
+        const statusPill = document.createElement("span");
+        statusPill.className = `outline-status-pill status-${node.status}`;
+        statusPill.textContent = OUTLINE_STATUS_LABELS[node.status];
+        row.append(statusPill);
+      }
+
       const stateInfo = cleanPageKey ? pageStates[cleanPageKey] : undefined;
       if (stateInfo?.exists) {
         const openExistingBtn = document.createElement("button");
         openExistingBtn.type = "button";
         openExistingBtn.className = "outline-page-status-badge is-existing";
-        openExistingBtn.textContent = `原稿あり (${stateInfo.char_count}文字)`;
-        openExistingBtn.title = "クリックして既存の原稿をエディタで開く";
+        openExistingBtn.textContent = `${stateInfo.char_count}字`;
+        openExistingBtn.title = `原稿あり（${stateInfo.char_count}文字）— クリックしてエディタで開く`;
         openExistingBtn.onclick = () => {
           if (cleanPageKey) void options.openPageInEditor(cleanPageKey);
         };
-        row.append(pagePathInput, openExistingBtn);
+        row.append(openExistingBtn);
       } else {
         const newBadge = document.createElement("span");
         newBadge.className = "outline-page-status-badge is-new";
-        newBadge.textContent = "原稿未作成";
-        row.append(pagePathInput, newBadge);
+        newBadge.textContent = "未作成";
+        row.append(newBadge);
       }
     }
 
-    // Row Actions
+    // Minimal inline indicators (note / asset count) + Hover-reveal "+" & "⋯" menu
     const rowActions = document.createElement("div");
     rowActions.className = "outline-row-actions";
 
+    const hasNote = Boolean(node.note && node.note.trim());
+    const isNoteEditing = expandedNotes.has(node.id);
+    if (hasNote || isNoteEditing) {
+      const noteToggle = document.createElement("button");
+      noteToggle.type = "button";
+      noteToggle.className = `outline-row-btn outline-subtle-pill${isNoteEditing ? " is-active" : ""}`;
+      noteToggle.textContent = "メモ";
+      noteToggle.title = isNoteEditing ? "メモ編集を閉じる" : "メモを編集";
+      noteToggle.onclick = () => {
+        if (expandedNotes.has(node.id)) expandedNotes.delete(node.id);
+        else expandedNotes.add(node.id);
+        renderTree();
+      };
+      rowActions.append(noteToggle);
+    }
+
+    const assetCount = node.assets?.length ?? 0;
+    if (assetCount > 0) {
+      const assetPill = document.createElement("button");
+      assetPill.type = "button";
+      assetPill.className = "outline-row-btn outline-subtle-pill";
+      assetPill.textContent = `🖼 ${assetCount}`;
+      assetPill.title = "紐づけ済みの画像・撮影予定を編集";
+      assetPill.onclick = () => openAssetLinkDialog(node);
+      rowActions.append(assetPill);
+    }
+
     const addChildBtn = document.createElement("button");
     addChildBtn.type = "button";
-    addChildBtn.className = "outline-row-btn";
-    addChildBtn.textContent = "＋子";
-    addChildBtn.title = "子項目（見出しまたは要点）を追加";
+    addChildBtn.className = "outline-row-btn outline-hover-btn";
+    addChildBtn.textContent = "＋";
+    addChildBtn.title = "子項目を追加";
+    addChildBtn.setAttribute("aria-label", `「${node.title || "項目"}」に子項目を追加`);
     addChildBtn.disabled = busy;
     addChildBtn.onclick = () => addChildToNode(node, insidePage || node.kind === "page");
 
-    const hasNote = Boolean(node.note && node.note.trim());
-    const isNoteOpen = hasNote || expandedNotes.has(node.id);
-    const noteBtn = document.createElement("button");
-    noteBtn.type = "button";
-    noteBtn.className = `outline-row-btn${hasNote ? " has-note" : ""}`;
-    noteBtn.textContent = "メモ";
-    noteBtn.title = "書くべき要点やAIへの執筆指示メモを編集";
-    noteBtn.setAttribute("aria-expanded", String(isNoteOpen));
-    noteBtn.onclick = () => {
-      if (expandedNotes.has(node.id)) {
-        expandedNotes.delete(node.id);
-      } else {
-        expandedNotes.add(node.id);
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "outline-row-btn outline-more-btn";
+    moreBtn.textContent = "⋯";
+    moreBtn.title = "詳細操作（生成・AI展開・メモ・画像・ステータス・複製・削除）";
+    moreBtn.setAttribute("aria-label", `「${node.title || "項目"}」の操作メニュー`);
+    moreBtn.disabled = busy;
+    moreBtn.onclick = () => {
+      const primaryGroup: MenuItemSpec[] = [];
+      if (insidePage && node.kind === "heading" && ownerPagePath) {
+        const positions = pageStates[ownerPagePath]?.heading_positions || [];
+        const matchPos = positions.find((p) => p.title === node.title.trim());
+        if (matchPos && options.openPageHeadingInEditor) {
+          primaryGroup.push({
+            label: "原稿の該当箇所へ移動",
+            onSelect: () =>
+              void options.openPageHeadingInEditor!(ownerPagePath, matchPos.start, matchPos.heading_end),
+          });
+        }
       }
-      renderTree();
+      if (node.kind === "section") {
+        primaryGroup.push({
+          label: "この章をAI生成",
+          disabled: collectPageNodes(node.children).length === 0,
+          onSelect: () => void runSectionGroupGeneration(node),
+        });
+      } else if (node.kind === "page") {
+        primaryGroup.push({
+          label: "このページをAI生成",
+          onSelect: () => void runManuscriptGeneration("page", node.id, true),
+        });
+      } else if (insidePage && node.kind === "heading") {
+        primaryGroup.push({
+          label: "この節をAI生成",
+          onSelect: () => void runManuscriptGeneration("section", node.id, true),
+        });
+      }
+      primaryGroup.push({
+        label: "AI展開（子項目を提案）…",
+        onSelect: () => openAiExpandDialog(node),
+      });
+
+      const editGroup: MenuItemSpec[] = [
+        {
+          label: isNoteEditing ? "メモ編集を閉じる" : "メモを編集",
+          onSelect: () => {
+            if (expandedNotes.has(node.id)) expandedNotes.delete(node.id);
+            else expandedNotes.add(node.id);
+            renderTree();
+          },
+        },
+        {
+          label: assetCount > 0 ? `画像・撮影予定（${assetCount}件）…` : "画像・撮影予定を紐づけ…",
+          onSelect: () => openAssetLinkDialog(node),
+        },
+        {
+          label: "複製",
+          onSelect: () => duplicateNode(node.id),
+        },
+        {
+          label: "階層を1段上げる (Shift+Tab)",
+          disabled: depth === 0,
+          onSelect: () => outdentNode(node.id),
+        },
+        {
+          label: "階層を1段下げる (Tab)",
+          onSelect: () => indentNode(node.id),
+        },
+      ];
+
+      const pageMetaGroup: MenuItemSpec[] = [];
+      if (node.kind === "page") {
+        pageMetaGroup.push({
+          label: "一括生成の対象に選択",
+          checked: selectedPageIds.has(node.id),
+          onSelect: () => {
+            if (selectedPageIds.has(node.id)) selectedPageIds.delete(node.id);
+            else selectedPageIds.add(node.id);
+            renderTree();
+          },
+        });
+        for (const st of ["todo", "draft", "review", "done"] as const) {
+          pageMetaGroup.push({
+            label: `状態：${OUTLINE_STATUS_LABELS[st]}`,
+            checked: node.status === st,
+            onSelect: () => {
+              pushUndoSnapshot();
+              if (node.status === st) delete node.status;
+              else node.status = st;
+              scheduleAutoSave();
+              renderTree();
+            },
+          });
+        }
+      }
+
+      const dangerGroup: MenuItemSpec[] = [
+        {
+          label: "この項目を削除",
+          danger: true,
+          onSelect: () => void confirmAndRemoveNode(node),
+        },
+      ];
+
+      openActionPopover(moreBtn, [primaryGroup, editGroup, pageMetaGroup, dangerGroup]);
     };
 
-    const aiExpandBtn = document.createElement("button");
-    aiExpandBtn.type = "button";
-    aiExpandBtn.className = "outline-row-btn";
-    aiExpandBtn.textContent = "AI展開";
-    aiExpandBtn.title = `「${node.title || "この項目"}」の配下に小見出し・要点をAI提案して追加`;
-    aiExpandBtn.disabled = busy;
-    aiExpandBtn.onclick = () => void expandNodeWithAi(node);
-
-    rowActions.append(addChildBtn, noteBtn, aiExpandBtn);
-
-    if (node.kind === "page" || (insidePage && node.kind === "heading")) {
-      const genItemBtn = document.createElement("button");
-      genItemBtn.type = "button";
-      genItemBtn.className = "outline-row-btn outline-row-generate-btn";
-      genItemBtn.textContent = node.kind === "page" ? "ページ生成" : "節を生成";
-      genItemBtn.title =
-        node.kind === "page"
-          ? `「${node.title}」の原稿をAI生成します（既存原稿がある場合はDiff確認）`
-          : `「${node.title}」セクションだけをAI生成して原稿へDiff反映します`;
-      genItemBtn.disabled = busy;
-      genItemBtn.onclick = () =>
-        void runManuscriptGeneration(
-          node.kind === "page" ? "page" : "section",
-          node.id,
-          true,
-        );
-      rowActions.append(genItemBtn);
-    }
-
-    const indentOutBtn = document.createElement("button");
-    indentOutBtn.type = "button";
-    indentOutBtn.className = "outline-row-btn outline-icon-btn";
-    indentOutBtn.textContent = "←";
-    indentOutBtn.title = "階層を1段上げる (Shift+Tab)";
-    indentOutBtn.setAttribute("aria-label", "階層を1段上げる");
-    indentOutBtn.disabled = busy || depth === 0;
-    indentOutBtn.onclick = () => outdentNode(node.id);
-
-    const indentInBtn = document.createElement("button");
-    indentInBtn.type = "button";
-    indentInBtn.className = "outline-row-btn outline-icon-btn";
-    indentInBtn.textContent = "→";
-    indentInBtn.title = "階層を1段下げる (Tab)";
-    indentInBtn.setAttribute("aria-label", "階層を1段下げる");
-    indentInBtn.disabled = busy;
-    indentInBtn.onclick = () => indentNode(node.id);
-
-    const deleteBtn = document.createElement("button");
-    deleteBtn.type = "button";
-    deleteBtn.className = "outline-row-btn outline-icon-btn outline-delete-btn";
-    deleteBtn.textContent = "×";
-    deleteBtn.title = "この項目を削除";
-    deleteBtn.setAttribute("aria-label", `「${node.title || "項目"}」を削除`);
-    deleteBtn.disabled = busy;
-    deleteBtn.onclick = () => removeNode(node.id);
-
-    rowActions.append(indentOutBtn, indentInBtn, deleteBtn);
+    rowActions.append(addChildBtn, moreBtn);
     row.append(rowActions);
     wrapper.append(row);
 
+    // Subtle 1-line note preview when note exists and editor is collapsed
+    if (hasNote && !isNoteEditing) {
+      const notePreview = document.createElement("button");
+      notePreview.type = "button";
+      notePreview.className = "outline-note-preview";
+      notePreview.textContent = node.note.trim().replace(/\s+/g, " ");
+      notePreview.title = "クリックしてメモを編集";
+      notePreview.onclick = () => {
+        expandedNotes.add(node.id);
+        renderTree();
+      };
+      wrapper.append(notePreview);
+    }
+
+    // Heading drift check + repair actions
     if (node.kind === "page" && node.page) {
       const page = node.page.replace(/^\/+/, "");
       const details = document.createElement("details");
       details.className = "outline-heading-check";
       const summary = document.createElement("summary");
       const differences = document.createElement("ul");
-      details.append(summary, differences);
+      const repairBar = document.createElement("div");
+      repairBar.className = "outline-drift-actions";
+      details.append(summary, differences, repairBar);
       wrapper.append(details);
       const update = () => {
         const actual = pageStates[page]?.headings;
@@ -823,6 +1214,7 @@ export function setupOutlineEditor(
         if (details.hidden) return;
         summary.textContent = `見出しのずれ（${missing.length + extra.length}件）`;
         differences.replaceChildren();
+        repairBar.replaceChildren();
         for (const [label, titles] of [["原稿にない見出し", missing], ["原稿にだけある見出し", extra]] as const) {
           for (const title of titles) {
             const item = document.createElement("li");
@@ -830,13 +1222,50 @@ export function setupOutlineEditor(
             differences.append(item);
           }
         }
+        if (extra.length > 0) {
+          const pullBtn = document.createElement("button");
+          pullBtn.type = "button";
+          pullBtn.className = "outline-row-btn";
+          pullBtn.textContent = `原稿の見出し ${extra.length}件を追加`;
+          pullBtn.onclick = () => {
+            pushUndoSnapshot();
+            node.collapsed = false;
+            for (const title of extra) {
+              node.children.push({
+                id: createNodeId(),
+                title,
+                note: "",
+                kind: "heading",
+                children: [],
+              });
+            }
+            scheduleAutoSave();
+            renderTree();
+            options.reportStatus(`${extra.length} 件の見出しをアウトラインへ追加しました。`);
+          };
+          repairBar.append(pullBtn);
+        }
+        if (missing.length > 0) {
+          const pushSkelBtn = document.createElement("button");
+          pushSkelBtn.type = "button";
+          pushSkelBtn.className = "outline-row-btn";
+          pushSkelBtn.textContent = "不足見出しを骨格追記";
+          pushSkelBtn.onclick = () => void runManuscriptGeneration("page", node.id, false);
+          repairBar.append(pushSkelBtn);
+        }
+        const reimportBtn = document.createElement("button");
+        reimportBtn.type = "button";
+        reimportBtn.className = "outline-row-btn";
+        reimportBtn.textContent = "このページを再取り込み";
+        reimportBtn.onclick = () => void handleReimportSinglePage(node);
+        repairBar.append(reimportBtn);
       };
       headingChecks.push(update);
       update();
     }
 
-    // Expandable Note Editor
-    if (isNoteOpen) {
+    // Expandable Note Editor (only when explicitly opened)
+    if (isNoteEditing) {
       const noteWrap = document.createElement("div");
       noteWrap.className = "outline-node-note-wrap";
       const noteInput = document.createElement("textarea");
@@ -847,7 +1276,6 @@ export function setupOutlineEditor(
       noteInput.value = node.note || "";
       noteInput.oninput = () => {
         node.note = noteInput.value;
-        if (node.note.trim()) expandedNotes.add(node.id);
         scheduleAutoSave();
       };
       noteWrap.append(noteInput);
@@ -856,13 +1284,22 @@ export function setupOutlineEditor(
 
     // Children
     if (!node.collapsed && node.children.length > 0) {
-      const childrenWrap = document.createElement("div");
-      childrenWrap.className = "outline-node-children";
-      const nextInsidePage = insidePage || node.kind === "page" || Boolean(node.page);
-      node.children.forEach((child) => {
-        childrenWrap.append(renderNodeElement(child, depth + 1, nextInsidePage));
-      });
-      wrapper.append(childrenWrap);
+      const hasActiveFilter = Boolean(searchQuery.trim()) || filterMode !== "all";
+      const visibleChildren = hasActiveFilter
+        ? node.children.filter((c) => nodeMatchesFilter(c, searchQuery, filterMode, pageStates))
+        : node.children;
+      if (visibleChildren.length > 0) {
+        const childrenWrap = document.createElement("div");
+        childrenWrap.className = "outline-node-children";
+        const nextInsidePage = insidePage || node.kind === "page" || Boolean(node.page);
+        const nextOwnerPage = node.kind === "page" ? cleanPageKey || null : ownerPagePath;
+        visibleChildren.forEach((child) => {
+          childrenWrap.append(
+            renderNodeElement(child, depth + 1, nextInsidePage, nextOwnerPage, duplicatePages),
+          );
+        });
+        wrapper.append(childrenWrap);
+      }
     }
 
     return wrapper;
@@ -933,7 +1370,7 @@ export function setupOutlineEditor(
       title: defaultTitle,
       note: "",
       kind,
-      ...(kind === "page" ? { page: suggestPagePath("page", doc.nodes) } : {}),
+      ...(kind === "page" ? { page: suggestPagePath("page", doc.nodes), status: "todo" as const } : {}),
       children: [],
     };
     doc.nodes.push(newNode);
@@ -956,7 +1393,7 @@ export function setupOutlineEditor(
       title: "",
       note: "",
       kind: childKind,
-      ...(childKind === "page" ? { page: suggestPagePath("page", doc.nodes) } : {}),
+      ...(childKind === "page" ? { page: suggestPagePath("page", doc.nodes), status: "todo" as const } : {}),
       children: [],
     };
     parent.children.push(child);
@@ -970,8 +1407,6 @@ export function setupOutlineEditor(
     if (!loc) return;
     pushUndoSnapshot();
     const current = loc.parentList[loc.index];
-    // If Enter is pressed on a page or section that already has expanded children, still add sibling at same level
-    // so Tab immediately nests it inside if desired.
     const nextKind: OutlineNodeKind = loc.insidePage
       ? current.kind === "point"
         ? "point"
@@ -985,13 +1420,25 @@ export function setupOutlineEditor(
       title: "",
       note: "",
       kind: nextKind,
-      ...(nextKind === "page" ? { page: suggestPagePath("page", doc.nodes) } : {}),
+      ...(nextKind === "page" ? { page: suggestPagePath("page", doc.nodes), status: "todo" as const } : {}),
       children: [],
     };
     loc.parentList.splice(loc.index + 1, 0, created);
     scheduleAutoSave();
     renderTree();
     focusNodeInput(id);
+  }
+
+  function duplicateNode(nodeId: string): void {
+    const loc = locateNode(doc.nodes, nodeId);
+    if (!loc) return;
+    pushUndoSnapshot();
+    const copy = duplicateSubtree(loc.parentList[loc.index], doc.nodes);
+    loc.parentList.splice(loc.index + 1, 0, copy);
+    scheduleAutoSave();
+    renderTree();
+    focusNodeInput(copy.id);
+    options.reportStatus("アウトライン項目を複製しました。");
   }
 
   function indentNode(nodeId: string): void {
@@ -1041,12 +1488,28 @@ export function setupOutlineEditor(
     focusNodeInput(nodeId);
   }
 
+  async function confirmAndRemoveNode(node: OutlineNodeItem): Promise<void> {
+    if (node.children.length > 0 || node.kind === "page" || node.kind === "section") {
+      const extraNote =
+        node.kind === "page"
+          ? "\n（※アウトライン上の項目のみ削除され、原稿ファイル自体は削除されません）"
+          : "";
+      const ok = await confirmAction(
+        `「${node.title || "無題の項目"}」${node.children.length > 0 ? `と子項目 ${node.children.length} 件` : ""}をアウトラインから削除しますか？${extraNote}`,
+        "削除する",
+      );
+      if (!ok) return;
+    }
+    removeNode(node.id);
+  }
+
   function removeNode(nodeId: string, focusAfterId?: string): void {
     const loc = locateNode(doc.nodes, nodeId);
     if (!loc) return;
     pushUndoSnapshot();
     loc.parentList.splice(loc.index, 1);
     expandedNotes.delete(nodeId);
+    selectedPageIds.delete(nodeId);
     scheduleAutoSave();
     renderTree();
     if (focusAfterId) focusNodeInput(focusAfterId);
@@ -1084,13 +1547,54 @@ export function setupOutlineEditor(
     renderTree();
   }
 
-  async function applyStarterTemplate(): Promise<void> {
+  function openTemplateDialog(): void {
+    const root = options.getProjectRoot();
+    if (!root || busy) return;
+    const { dialog, body } = featureDialog("テンプレートからアウトラインを作成");
+    dialog.id = "outline-template-dialog";
+    dialog.dataset.dialogInitialWidth = "520";
+
+    const desc = document.createElement("p");
+    desc.className = "muted";
+    desc.textContent = "マニュアルの用途に合う構成テンプレートを選択してください（AI設定なしですぐに使えます）。";
+
+    const presetLabel = document.createElement("label");
+    presetLabel.textContent = "テンプレートの種類";
+    const presetSelect = document.createElement("select");
+    presetSelect.id = "outline-template-preset-select";
+    presetSelect.add(new Option("標準マニュアル（はじめに・導入・主要機能・FAQ の4ページ）", "standard"));
+    presetSelect.add(new Option("業務・操作手順書（対象業務・事前準備・日常操作・例外対応）", "procedure"));
+    presetSelect.add(new Option("管理者・運用ガイド（構成要件・初期構築・権限管理・保守運用）", "admin"));
+    presetSelect.add(new Option("FAQ・リファレンス集（早見表・FAQ・設定一覧・トラブル対処）", "faq"));
+    presetLabel.append(presetSelect);
+
+    const actions = document.createElement("div");
+    actions.className = "actions dialog-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "キャンセル";
+    cancelBtn.onclick = () => dialog.close();
+    const applyBtn = document.createElement("button");
+    applyBtn.id = "outline-template-apply-btn";
+    applyBtn.type = "button";
+    applyBtn.className = "primary";
+    applyBtn.textContent = "このテンプレートを適用";
+    applyBtn.onclick = () => {
+      const preset = presetSelect.value;
+      dialog.close();
+      void applyStarterTemplate(preset);
+    };
+    actions.append(cancelBtn, applyBtn);
+    body.append(desc, presetLabel, actions);
+  }
+
+  async function applyStarterTemplate(preset = "standard"): Promise<void> {
     const root = options.getProjectRoot();
     if (!root || busy) return;
     clearRecovery();
     setBusyState(true, "テンプレートを準備しています…");
     try {
-      const raw = await options.rpc("outline-template", { topic: doc.title }, root);
+      const raw = await options.rpc("outline-template", { topic: doc.title, preset }, root);
       if (root !== options.getProjectRoot()) return;
       const parsed = JSON.parse(raw) as {
         outline: OutlineDocumentData;
@@ -1102,7 +1606,7 @@ export function setupOutlineEditor(
       titleInput.value = doc.title;
       await persistOutline(root, cloneDoc(doc), false);
       renderTree();
-      options.reportStatus("定番構成のアウトラインを作成しました。");
+      options.reportStatus("テンプレートからアウトラインを作成しました。");
     } catch (error) {
       options.reportStatus(formatErr(error), true);
     } finally {
@@ -1115,7 +1619,7 @@ export function setupOutlineEditor(
     const root = options.getProjectRoot();
     if (!root || busy) return;
     clearRecovery();
-    setBusyState(true, "既存の原稿から見出し構造を取り込んでいます…");
+    setBusyState(true, "既存の原稿を取り込んでいます…");
     try {
       const raw = await options.rpc("outline-import-existing", {}, root);
       if (root !== options.getProjectRoot()) return;
@@ -1135,12 +1639,379 @@ export function setupOutlineEditor(
       const msg = formatErr(error);
       options.reportStatus(msg, true);
       showRecovery(msg, [
-        { label: "定番テンプレートを作成", primary: true, run: () => void applyStarterTemplate() },
+        { label: "定番テンプレートを作成", primary: true, run: () => openTemplateDialog() },
       ]);
     } finally {
       setBusyState(false);
       updateToolbarCounts();
     }
+  }
+
+  async function handleReimportSinglePage(pageNode: OutlineNodeItem): Promise<void> {
+    const root = options.getProjectRoot();
+    if (!root || busy || !pageNode.page) return;
+    clearRecovery();
+    setBusyState(true, `${pageNode.page} を再取り込みしています…`);
+    try {
+      const raw = await options.rpc("outline-import-page", { page: pageNode.page }, root);
+      if (root !== options.getProjectRoot()) return;
+      const parsed = JSON.parse(raw) as {
+        title: string;
+        children: OutlineNodeItem[];
+        page_states?: Record<string, PageStateInfo>;
+      };
+      pushUndoSnapshot();
+      const loc = locateNode(doc.nodes, pageNode.id);
+      if (loc) {
+        const target = loc.parentList[loc.index];
+        target.children = cloneNodes(parsed.children);
+        if (parsed.title) target.title = parsed.title;
+      }
+      if (parsed.page_states) pageStates = parsed.page_states;
+      await persistOutline(root, cloneDoc(doc), false);
+      renderTree();
+      options.reportStatus(`${pageNode.page} の見出し構成を原稿から再取り込みしました。`);
+    } catch (error) {
+      options.reportStatus(formatErr(error), true);
+    } finally {
+      setBusyState(false);
+      updateToolbarCounts();
+    }
+  }
+
+  function openAssetLinkDialog(node: OutlineNodeItem): void {
+    const { dialog, body } = featureDialog(`画像・撮影予定の紐づけ：${node.title || "項目"}`);
+    dialog.id = "outline-asset-dialog";
+    dialog.dataset.dialogInitialWidth = "560";
+
+    const currentAssets = [...(node.assets || [])];
+    const availableAssets = options.listProjectAssets ? options.listProjectAssets() : [];
+
+    const desc = document.createElement("p");
+    desc.className = "muted";
+    desc.textContent =
+      "プロジェクト内の画像ファイル、または撮影予定の画面メモを紐づけると、AI原稿生成や骨格出力に反映されます。";
+
+    const listEl = document.createElement("div");
+    listEl.className = "outline-asset-dialog-list";
+
+    const renderList = () => {
+      listEl.replaceChildren();
+      if (currentAssets.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "muted";
+        empty.textContent = "紐づけられた画像・撮影予定はありません。";
+        listEl.append(empty);
+        return;
+      }
+      currentAssets.forEach((entry, idx) => {
+        const row = document.createElement("div");
+        row.className = "outline-asset-dialog-row";
+        const span = document.createElement("span");
+        span.textContent = entry;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "outline-row-btn outline-delete-btn";
+        rm.textContent = "削除";
+        rm.onclick = () => {
+          currentAssets.splice(idx, 1);
+          renderList();
+        };
+        row.append(span, rm);
+        listEl.append(row);
+      });
+    };
+
+    const addControls = document.createElement("div");
+    addControls.className = "outline-asset-add-row";
+    const memoInput = document.createElement("input");
+    memoInput.type = "text";
+    memoInput.placeholder = "画像パス（例: assets/top.png）または撮影予定メモ";
+    const addMemoBtn = document.createElement("button");
+    addMemoBtn.type = "button";
+    addMemoBtn.textContent = "追加";
+    addMemoBtn.onclick = () => {
+      const val = memoInput.value.trim();
+      if (!val || currentAssets.includes(val)) return;
+      currentAssets.push(val);
+      memoInput.value = "";
+      renderList();
+    };
+    addControls.append(memoInput, addMemoBtn);
+
+    if (availableAssets.length > 0) {
+      const pickWrap = document.createElement("div");
+      pickWrap.className = "outline-asset-add-row";
+      const pickSelect = document.createElement("select");
+      for (const a of availableAssets) pickSelect.add(new Option(a, a));
+      const pickBtn = document.createElement("button");
+      pickBtn.type = "button";
+      pickBtn.textContent = "既存画像を追加";
+      pickBtn.onclick = () => {
+        const val = pickSelect.value;
+        if (!val || currentAssets.includes(val)) return;
+        currentAssets.push(val);
+        renderList();
+      };
+      pickWrap.append(pickSelect, pickBtn);
+      body.append(desc, listEl, pickWrap, addControls);
+    } else {
+      body.append(desc, listEl, addControls);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "actions dialog-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "キャンセル";
+    cancelBtn.onclick = () => dialog.close();
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "primary";
+    saveBtn.textContent = "反映する";
+    saveBtn.onclick = () => {
+      pushUndoSnapshot();
+      if (currentAssets.length > 0) node.assets = currentAssets;
+      else delete node.assets;
+      scheduleAutoSave();
+      renderTree();
+      dialog.close();
+    };
+    actions.append(cancelBtn, saveBtn);
+    body.append(actions);
+    renderList();
+    memoInput.focus();
+  }
+
+  function openMarkdownIoDialog(): void {
+    const { dialog, body } = featureDialog("Markdown 箇条書きの入出力");
+    dialog.id = "outline-md-io-dialog";
+    dialog.dataset.dialogInitialWidth = "640";
+
+    const exportSec = document.createElement("section");
+    exportSec.className = "outline-md-io-section";
+    const expH = document.createElement("h3");
+    expH.textContent = "現在のアウトラインを Markdown で書き出す";
+    const expArea = document.createElement("textarea");
+    expArea.id = "outline-md-export-area";
+    expArea.rows = 6;
+    expArea.readOnly = true;
+    expArea.value = exportOutlineToMarkdown(doc);
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.textContent = "クリップボードにコピー";
+    copyBtn.onclick = () => {
+      void navigator.clipboard?.writeText(expArea.value).then(() => {
+        options.reportStatus("アウトラインのMarkdown目次をコピーしました。");
+      });
+    };
+    exportSec.append(expH, expArea, copyBtn);
+
+    const importSec = document.createElement("section");
+    importSec.className = "outline-md-io-section";
+    const impH = document.createElement("h3");
+    impH.textContent = "Markdown 箇条書き・見出しを貼り付けて取り込む";
+    const impArea = document.createElement("textarea");
+    impArea.id = "outline-md-import-area";
+    impArea.rows = 6;
+    impArea.placeholder = "- はじめに\n  - 概要\n  - 主な特徴\n- 基本操作\n  - 保存手順";
+    const impMode = document.createElement("select");
+    impMode.add(new Option("現在のアウトラインの末尾に追加", "append"));
+    impMode.add(new Option("現在のアウトラインを置き換える（Undo可）", "replace"));
+    const impActions = document.createElement("div");
+    impActions.className = "actions dialog-actions";
+    const cancelImpBtn = document.createElement("button");
+    cancelImpBtn.type = "button";
+    cancelImpBtn.textContent = "キャンセル";
+    cancelImpBtn.onclick = () => dialog.close();
+    const applyImpBtn = document.createElement("button");
+    applyImpBtn.id = "outline-md-import-apply-btn";
+    applyImpBtn.type = "button";
+    applyImpBtn.className = "primary";
+    applyImpBtn.textContent = "アウトラインへ取り込む";
+    applyImpBtn.onclick = () => {
+      const parsed = parseMarkdownToOutlineNodes(impArea.value, impMode.value === "append" ? doc.nodes : []);
+      if (parsed.length === 0) {
+        options.reportStatus("取り込める項目がありません。", true);
+        return;
+      }
+      pushUndoSnapshot();
+      if (impMode.value === "replace") doc.nodes = parsed;
+      else doc.nodes.push(...parsed);
+      scheduleAutoSave();
+      renderTree();
+      dialog.close();
+      options.reportStatus(`${parsed.length} 件のトップ項目を取り込みました。`);
+    };
+    impActions.append(cancelImpBtn, applyImpBtn);
+    importSec.append(impH, impArea, impMode, impActions);
+    body.append(exportSec, importSec);
+  }
+
+  function createAiProgressPanel(
+    dialog: HTMLDialogElement,
+    root: string,
+    initialMessage: string,
+  ): {
+    el: HTMLElement;
+    start: () => Promise<void>;
+    stop: (keepVisible?: boolean) => void;
+    isRunning: () => boolean;
+  } {
+    const panel = document.createElement("section");
+    panel.className = "outline-ai-progress-panel";
+    panel.setAttribute("role", "status");
+    panel.setAttribute("aria-live", "polite");
+    panel.hidden = true;
+
+    const header = document.createElement("div");
+    header.className = "outline-ai-progress-header";
+
+    const statusWrap = document.createElement("div");
+    statusWrap.className = "outline-ai-progress-status";
+    const dot = document.createElement("span");
+    dot.className = "outline-ai-progress-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const latestEl = document.createElement("strong");
+    latestEl.className = "outline-ai-progress-latest";
+    latestEl.textContent = initialMessage;
+    statusWrap.append(dot, latestEl);
+
+    const metaWrap = document.createElement("div");
+    metaWrap.className = "outline-ai-progress-meta";
+    const elapsedEl = document.createElement("span");
+    elapsedEl.className = "outline-ai-progress-elapsed muted";
+    elapsedEl.textContent = "0秒";
+    const abortBtn = document.createElement("button");
+    abortBtn.type = "button";
+    abortBtn.className = "outline-ai-progress-cancel progress-control";
+    abortBtn.textContent = "中断";
+    metaWrap.append(elapsedEl, abortBtn);
+
+    header.append(statusWrap, metaWrap);
+
+    const logList = document.createElement("ul");
+    logList.className = "outline-ai-progress-log";
+    panel.append(header, logList);
+
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+    let running = false;
+    let startedAt = 0;
+    let lastCount = -1;
+    let lastSignature = "";
+
+    const renderLogs = (logs: Array<{ time?: string; message?: string }>) => {
+      const visible = logs.filter((entry) => Boolean(entry.message?.trim()));
+      const signature = `${visible.length}:${visible.at(-1)?.time || ""}:${visible.at(-1)?.message || ""}`;
+      if (signature === lastSignature && visible.length === lastCount) return;
+      lastCount = visible.length;
+      lastSignature = signature;
+
+      if (visible.length === 0) {
+        latestEl.textContent = initialMessage;
+        const li = document.createElement("li");
+        li.className = "outline-ai-progress-item muted";
+        li.textContent = initialMessage;
+        logList.replaceChildren(li);
+        return;
+      }
+      latestEl.textContent = visible.at(-1)!.message!.trim();
+      const frag = document.createDocumentFragment();
+      for (const entry of visible.slice(-30)) {
+        const li = document.createElement("li");
+        li.className = "outline-ai-progress-item";
+        if (entry.time) {
+          const t = document.createElement("time");
+          t.textContent = entry.time;
+          li.append(t);
+        }
+        const span = document.createElement("span");
+        span.textContent = entry.message!.trim();
+        li.append(span);
+        frag.append(li);
+      }
+      logList.replaceChildren(frag);
+      logList.scrollTop = logList.scrollHeight;
+    };
+
+    const pollOnce = () => {
+      if (!running || !dialog.open || root !== options.getProjectRoot()) return;
+      void options
+        .rpc("agent-progress", {}, root)
+        .then((raw) => {
+          if (!running || !dialog.open) return;
+          const parsed = JSON.parse(raw) as {
+            logs?: Array<{ time?: string; message?: string }>;
+          };
+          renderLogs(parsed.logs || []);
+        })
+        .catch(() => {});
+    };
+
+    const requestCancel = () => {
+      if (!running) return;
+      abortBtn.disabled = true;
+      abortBtn.textContent = "中断中…";
+      latestEl.textContent = "AI処理の中断を要求しています…";
+      void options.rpc("agent-cancel", {}, root).catch(() => {});
+    };
+
+    abortBtn.onclick = requestCancel;
+
+    dialog.addEventListener("close", () => {
+      if (running) {
+        void options.rpc("agent-cancel", {}, root).catch(() => {});
+      }
+      stop(false);
+    });
+
+    function stop(keepVisible = false): void {
+      running = false;
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (elapsedTimer) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+      panel.classList.remove("is-running");
+      abortBtn.hidden = true;
+      if (!keepVisible) {
+        panel.hidden = true;
+      }
+    }
+
+    async function start(): Promise<void> {
+      stop(false);
+      running = true;
+      startedAt = Date.now();
+      lastCount = -1;
+      lastSignature = "";
+      panel.hidden = false;
+      panel.classList.add("is-running");
+      abortBtn.hidden = false;
+      abortBtn.disabled = false;
+      abortBtn.textContent = "中断";
+      elapsedEl.textContent = "0秒";
+      renderLogs([]);
+      try {
+        await options.rpc("agent-progress-clear", {}, root);
+      } catch {
+        // Ignore clear failure and continue polling.
+      }
+      if (!running || !dialog.open) return;
+      elapsedTimer = setInterval(() => {
+        if (!running) return;
+        const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+        elapsedEl.textContent = `${sec}秒`;
+      }, 1000);
+      pollOnce();
+      pollTimer = setInterval(pollOnce, 800);
+    }
+
+    return { el: panel, start, stop, isRunning: () => running };
   }
 
   function openAiSuggestDialog(): void {
@@ -1191,45 +2062,102 @@ export function setupOutlineEditor(
     submitBtn.id = "outline-ai-suggest-submit";
     submitBtn.type = "button";
     submitBtn.className = "primary";
-    submitBtn.textContent = "AIでたたき台を作成";
+    submitBtn.textContent = "構成案を生成";
 
-    actions.append(cancelBtn, submitBtn);
-    body.append(intro, promptLabel, mergeLabel, errorBox, actions);
+    const progressPanel = createAiProgressPanel(
+      dialog,
+      root,
+      "AIへアウトライン構成案の作成を依頼しています…",
+    );
+    const preview = document.createElement("section");
+    preview.className = "outline-suggestion-preview";
+    preview.setAttribute("aria-label", "AIの構成案");
+    preview.hidden = true;
+    const applyBtn = document.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.className = "primary";
+    applyBtn.textContent = "構成案を反映";
+    applyBtn.hidden = true;
+    actions.append(cancelBtn, submitBtn, applyBtn);
+    body.append(intro, promptLabel, progressPanel.el, preview, mergeLabel, errorBox, actions);
     promptArea.focus();
+
+    function renderSuggestionNodes(nodes: OutlineNodeItem[]): HTMLUListElement {
+      const list = document.createElement("ul");
+      for (const node of nodes) {
+        const item = document.createElement("li");
+        item.textContent = node.page ? `${node.title}（${node.page}）` : node.title;
+        if (node.note) {
+          const note = document.createElement("div");
+          note.className = "muted";
+          note.textContent = node.note;
+          item.append(note);
+        }
+        if (node.children.length) item.append(renderSuggestionNodes(node.children));
+        list.append(item);
+      }
+      return list;
+    }
+
+    promptArea.oninput = () => {
+      preview.hidden = true;
+      applyBtn.hidden = true;
+      submitBtn.hidden = false;
+    };
 
     submitBtn.onclick = () => {
       void (async () => {
         errorBox.hidden = true;
         errorBox.replaceChildren();
+        preview.hidden = true;
         submitBtn.disabled = true;
-        cancelBtn.disabled = true;
+        promptArea.disabled = true;
         const originalLabel = submitBtn.textContent;
         submitBtn.textContent = "AIで構成案を作成中…";
+        await progressPanel.start();
+        if (!dialog.open || root !== options.getProjectRoot()) {
+          progressPanel.stop(false);
+          return;
+        }
         try {
           const raw = await options.rpc(
             "outline-ai-suggest",
             { mode: "full", prompt: promptArea.value.trim() },
             root,
           );
-          if (root !== options.getProjectRoot()) return;
+          if (!dialog.open || root !== options.getProjectRoot()) return;
           const parsed = JSON.parse(raw) as {
             outline: OutlineDocumentData;
             page_states?: Record<string, PageStateInfo>;
           };
-          pushUndoSnapshot();
           const suggestedDoc = cloneDoc(parsed.outline);
-          if (doc.nodes.length > 0 && mergeSelect.value === "append") {
-            doc.nodes.push(...suggestedDoc.nodes);
-          } else {
-            doc = suggestedDoc;
-            titleInput.value = doc.title;
-          }
-          if (parsed.page_states) pageStates = parsed.page_states;
-          await persistOutline(root, cloneDoc(doc), false);
-          renderTree();
-          dialog.close();
-          options.reportStatus("AIがアウトラインのたたき台を作成しました。");
+          const title = document.createElement("h2");
+          title.textContent = suggestedDoc.title;
+          preview.replaceChildren(title, renderSuggestionNodes(suggestedDoc.nodes));
+          preview.hidden = false;
+          submitBtn.hidden = true;
+          applyBtn.hidden = false;
+          applyBtn.onclick = () => {
+            if (root !== options.getProjectRoot() || applyBtn.hidden) return;
+            pushUndoSnapshot();
+            if (doc.nodes.length > 0 && mergeSelect.value === "append") {
+              doc.nodes.push(...suggestedDoc.nodes);
+            } else {
+              doc = suggestedDoc;
+              titleInput.value = doc.title;
+            }
+            if (parsed.page_states) pageStates = parsed.page_states;
+            renderTree();
+            dialog.close();
+            void persistOutline(root, cloneDoc(doc), false).then((saved) => {
+              if (saved && root === options.getProjectRoot()) {
+                options.reportStatus("アウトラインにAIの構成案を反映しました。");
+              }
+            });
+          };
+          applyBtn.focus();
         } catch (error) {
+          if (!dialog.open || root !== options.getProjectRoot()) return;
           const msg = formatErr(error);
           const p = document.createElement("p");
           p.className = "dialog-error";
@@ -1248,57 +2176,369 @@ export function setupOutlineEditor(
           fallbackTplBtn.textContent = "定番テンプレートで始める（AI不要）";
           fallbackTplBtn.onclick = () => {
             dialog.close();
-            void applyStarterTemplate();
+            openTemplateDialog();
           };
           recActions.append(openSettingsBtn, fallbackTplBtn);
           errorBox.append(p, recActions);
           errorBox.hidden = false;
         } finally {
+          progressPanel.stop(false);
           submitBtn.disabled = false;
-          cancelBtn.disabled = false;
+          promptArea.disabled = false;
           submitBtn.textContent = originalLabel;
         }
       })();
     };
   }
 
-  async function expandNodeWithAi(node: OutlineNodeItem): Promise<void> {
+  function openAiExpandDialog(node: OutlineNodeItem): void {
     const root = options.getProjectRoot();
     if (!root || busy) return;
-    clearRecovery();
-    setBusyState(true, `「${node.title || "項目"}」をAI展開中…`);
-    try {
-      const raw = await options.rpc(
-        "outline-ai-suggest",
-        { mode: "expand", outline: cloneDoc(doc), target_id: node.id },
-        root,
-      );
-      if (root !== options.getProjectRoot()) return;
-      const parsed = JSON.parse(raw) as { children: OutlineNodeItem[] };
-      if (!parsed.children?.length) {
-        options.reportStatus("追加する展開項目がありませんでした。");
-        return;
-      }
+
+    const { dialog, body } = featureDialog(`「${node.title || "項目"}」をAI展開`);
+    dialog.id = "outline-ai-expand-dialog";
+    dialog.dataset.dialogInitialWidth = "560";
+
+    const instLabel = document.createElement("label");
+    instLabel.textContent = "展開時の追加指示（任意）";
+    const instInput = document.createElement("textarea");
+    instInput.id = "outline-ai-expand-prompt";
+    instInput.rows = 3;
+    instInput.placeholder = "例：初心者向けに前提条件と注意点を含めて3〜4項目に分解して";
+    instLabel.append(instInput);
+
+    const progressPanel = createAiProgressPanel(
+      dialog,
+      root,
+      `「${node.title || "項目"}」の展開候補を作成しています…`,
+    );
+    const previewBox = document.createElement("div");
+    previewBox.className = "outline-suggestion-preview";
+    previewBox.hidden = true;
+
+    const errorBox = document.createElement("div");
+    errorBox.className = "outline-dialog-error-box";
+    errorBox.hidden = true;
+
+    const actions = document.createElement("div");
+    actions.className = "actions dialog-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "キャンセル";
+    cancelBtn.onclick = () => dialog.close();
+    const runBtn = document.createElement("button");
+    runBtn.id = "outline-ai-expand-submit";
+    runBtn.type = "button";
+    runBtn.className = "primary";
+    runBtn.textContent = "展開候補を作成";
+    const applyBtn = document.createElement("button");
+    applyBtn.id = "outline-ai-expand-apply";
+    applyBtn.type = "button";
+    applyBtn.className = "primary";
+    applyBtn.textContent = "選択した候補を追加";
+    applyBtn.hidden = true;
+    actions.append(cancelBtn, runBtn, applyBtn);
+    body.append(instLabel, progressPanel.el, previewBox, errorBox, actions);
+    instInput.focus();
+
+    let proposedChildren: OutlineNodeItem[] = [];
+    const selectedIndices = new Set<number>();
+
+    runBtn.onclick = () => {
+      void (async () => {
+        errorBox.hidden = true;
+        errorBox.replaceChildren();
+        previewBox.hidden = true;
+        runBtn.disabled = true;
+        instInput.disabled = true;
+        runBtn.textContent = "AIで展開候補を作成中…";
+        await progressPanel.start();
+        if (!dialog.open || root !== options.getProjectRoot()) {
+          progressPanel.stop(false);
+          return;
+        }
+        try {
+          const raw = await options.rpc(
+            "outline-ai-suggest",
+            {
+              mode: "expand",
+              outline: cloneDoc(doc),
+              target_id: node.id,
+              prompt: instInput.value.trim(),
+            },
+            root,
+          );
+          if (!dialog.open || root !== options.getProjectRoot()) return;
+          const parsed = JSON.parse(raw) as { children?: OutlineNodeItem[] };
+          proposedChildren = cloneNodes(parsed.children || []);
+          if (proposedChildren.length === 0) {
+            errorBox.textContent = "追加する展開候補がありませんでした。";
+            errorBox.hidden = false;
+            return;
+          }
+          selectedIndices.clear();
+          previewBox.replaceChildren();
+          proposedChildren.forEach((child, idx) => {
+            selectedIndices.add(idx);
+            const lbl = document.createElement("label");
+            lbl.className = "setting-checkbox outline-expand-candidate";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = true;
+            cb.onchange = () => {
+              if (cb.checked) selectedIndices.add(idx);
+              else selectedIndices.delete(idx);
+              applyBtn.disabled = selectedIndices.size === 0;
+            };
+            const textWrap = document.createElement("span");
+            textWrap.textContent = child.note ? `${child.title} — ${child.note}` : child.title;
+            lbl.append(cb, textWrap);
+            previewBox.append(lbl);
+          });
+          previewBox.hidden = false;
+          runBtn.hidden = true;
+          applyBtn.hidden = false;
+          applyBtn.disabled = false;
+          applyBtn.focus();
+        } catch (error) {
+          if (!dialog.open || root !== options.getProjectRoot()) return;
+          const p = document.createElement("p");
+          p.className = "dialog-error";
+          p.textContent = formatErr(error);
+          const settingsBtn = document.createElement("button");
+          settingsBtn.type = "button";
+          settingsBtn.textContent = "AI接続を設定する…";
+          settingsBtn.onclick = () => {
+            dialog.close();
+            options.openAiSettings();
+          };
+          errorBox.append(p, settingsBtn);
+          errorBox.hidden = false;
+        } finally {
+          progressPanel.stop(false);
+          runBtn.disabled = false;
+          instInput.disabled = false;
+          runBtn.textContent = "展開候補を作成";
+        }
+      })();
+    };
+
+    applyBtn.onclick = () => {
+      const chosen = proposedChildren.filter((_, idx) => selectedIndices.has(idx));
+      if (chosen.length === 0) return;
       pushUndoSnapshot();
       const loc = locateNode(doc.nodes, node.id);
       if (loc) {
         const target = loc.parentList[loc.index];
         target.collapsed = false;
-        target.children.push(...cloneNodes(parsed.children));
+        target.children.push(...cloneNodes(chosen));
       }
-      await persistOutline(root, cloneDoc(doc), false);
+      dialog.close();
       renderTree();
-      options.reportStatus(`「${node.title}」に ${parsed.children.length} 件の子項目を追加しました。`);
+      void persistOutline(root, cloneDoc(doc), false).then(() => {
+        options.reportStatus(`「${node.title}」に ${chosen.length} 件の子項目を追加しました。`);
+      });
+    };
+  }
+
+  async function runAiOutlineReview(): Promise<void> {
+    const root = options.getProjectRoot();
+    if (!root || busy || doc.nodes.length === 0) return;
+    clearRecovery();
+    setBusyState(true, "AIが構成を診断中…");
+    try {
+      await options.rpc("agent-progress-clear", {}, root);
+    } catch {
+      // Ignore clear failure.
+    }
+    const progressTimer = setInterval(() => {
+      void options
+        .rpc("agent-progress", {}, root)
+        .then((raw) => {
+          const p = JSON.parse(raw) as { logs?: Array<{ message?: string }> };
+          const latest = p.logs?.at(-1)?.message;
+          if (latest && busy) saveStateBadge.textContent = latest;
+        })
+        .catch(() => {});
+    }, 900);
+    try {
+      const raw = await options.rpc("outline-ai-review", { outline: cloneDoc(doc) }, root);
+      if (root !== options.getProjectRoot()) return;
+      const review = JSON.parse(raw) as OutlineReviewResult;
+      setBusyState(false, "構成レビュー完了");
+      openAiReviewResultDialog(review);
     } catch (error) {
-      const msg = String(error);
+      const msg = formatErr(error);
       options.reportStatus(msg, true);
       showRecovery(msg, [
         { label: "AI接続を設定する…", primary: true, run: () => options.openAiSettings() },
       ]);
     } finally {
+      clearInterval(progressTimer);
       setBusyState(false);
       updateToolbarCounts();
     }
+  }
+
+  function openAiReviewResultDialog(review: OutlineReviewResult): void {
+    const { dialog, body } = featureDialog("AI構成レビュー結果");
+    dialog.id = "outline-ai-review-dialog";
+    dialog.dataset.dialogInitialWidth = "640";
+
+    const summary = document.createElement("p");
+    summary.textContent = review.summary || "診断が完了しました。";
+    body.append(summary);
+
+    const sections: Array<[string, string[]]> = [
+      ["良い点", review.strengths || []],
+      ["抜け漏れ・不足の指摘", review.gaps || []],
+      ["重複・整理候補", review.duplicates || []],
+      ["読者導線・順序の改善案", review.flow_suggestions || []],
+    ];
+    for (const [heading, items] of sections) {
+      const sec = document.createElement("section");
+      sec.className = "outline-review-result-section";
+      const h = document.createElement("h3");
+      h.textContent = `${heading}（${items.length}件）`;
+      sec.append(h);
+      if (items.length === 0) {
+        const none = document.createElement("p");
+        none.className = "muted";
+        none.textContent = "特に指摘はありません。";
+        sec.append(none);
+      } else {
+        const ul = document.createElement("ul");
+        for (const text of items) {
+          const li = document.createElement("li");
+          li.textContent = text;
+          ul.append(li);
+        }
+        sec.append(ul);
+      }
+      body.append(sec);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "actions dialog-actions";
+    const okBtn = document.createElement("button");
+    okBtn.type = "button";
+    okBtn.className = "primary";
+    okBtn.textContent = "確認を完了";
+    okBtn.onclick = () => dialog.close();
+    actions.append(okBtn);
+    body.append(actions);
+  }
+
+  async function runSectionGroupGeneration(sectionNode: OutlineNodeItem): Promise<void> {
+    const targets = collectPageNodes(sectionNode.children);
+    if (targets.length === 0) return;
+    await runSelectedPagesGeneration(targets, true, "");
+  }
+
+  async function runSelectedPagesGeneration(
+    targetPages: OutlineNodeItem[],
+    useAi: boolean,
+    instruction: string,
+  ): Promise<void> {
+    const root = options.getProjectRoot();
+    if (!root || busy || targetPages.length === 0) return;
+    clearRecovery();
+    cancelGenerationRequested = false;
+    setBusyState(
+      true,
+      useAi ? `AI生成開始（${targetPages.length}頁）…` : "見出し骨格を作成中…",
+      useAi && targetPages.length > 1,
+    );
+
+    const openEditor = options.getCurrentEditor();
+    const collected: GeneratedPageCandidate[] = [];
+    let failedError = "";
+
+    try {
+      for (let i = 0; i < targetPages.length; i++) {
+        if (cancelGenerationRequested || root !== options.getProjectRoot()) break;
+        const pageNode = targetPages[i];
+        saveStateBadge.textContent = useAi
+          ? `(${i + 1}/${targetPages.length}) 「${pageNode.title || pageNode.page}」を生成中…`
+          : `(${i + 1}/${targetPages.length}) 「${pageNode.title || pageNode.page}」の骨格を作成中…`;
+        try {
+          const raw = await options.rpc(
+            "outline-generate-manuscript",
+            {
+              outline: cloneDoc(doc),
+              scope: "page",
+              target_id: pageNode.id,
+              instruction,
+              use_ai: useAi,
+              ...(openEditor
+                ? { editor_page: openEditor.page, editor_content: openEditor.content }
+                : {}),
+            },
+            root,
+          );
+          if (root !== options.getProjectRoot()) return;
+          const parsed = JSON.parse(raw) as { items?: GeneratedPageCandidate[] };
+          if (parsed.items?.length) collected.push(...parsed.items);
+        } catch (error) {
+          failedError = formatErr(error);
+          break;
+        }
+      }
+    } finally {
+      setBusyState(false);
+      updateToolbarCounts();
+    }
+
+    if (root !== options.getProjectRoot()) return;
+
+    if (collected.length === 0) {
+      if (failedError) {
+        options.reportStatus(failedError, true);
+        showRecovery(failedError, [
+          { label: "AI接続を設定する…", primary: true, run: () => options.openAiSettings() },
+          {
+            label: "見出し骨格として出力する（AI不要）",
+            run: () => void runSelectedPagesGeneration(targetPages, false, ""),
+          },
+        ]);
+      } else {
+        saveStateBadge.textContent = "生成を中断しました";
+      }
+      return;
+    }
+
+    if (cancelGenerationRequested) {
+      options.reportStatus(`生成を中断しました。生成済みの ${collected.length} ページを確認できます。`);
+    } else if (failedError) {
+      options.reportStatus(
+        `途中でエラーが発生しました（${failedError}）。生成済みの ${collected.length} ページを確認・保存できます。`,
+        true,
+      );
+    }
+
+    if (collected.length === 1 && collected[0].exists && !cancelGenerationRequested && !failedError) {
+      const single = collected[0];
+      const decision = await reviewSelection(
+        `${single.page}（アウトラインから生成）`,
+        single.existing_content,
+        single.generated_content,
+        undefined,
+        "",
+        useAi,
+      );
+      if (decision.action === "retry") {
+        await runSelectedPagesGeneration(targetPages, useAi, decision.feedback);
+        return;
+      }
+      if (decision.action !== "adopt") {
+        saveStateBadge.textContent = "反映をキャンセルしました";
+        return;
+      }
+      await saveAdoptedSinglePage(root, single, decision.content);
+      return;
+    }
+
+    await openBatchGenerationReviewDialog(root, collected, useAi);
   }
 
   async function runManuscriptGeneration(
@@ -1312,16 +2552,44 @@ export function setupOutlineEditor(
     clearRecovery();
 
     let instruction = retryFeedback;
-    if (useAi && scope === "all" && !retryFeedback) {
-      const confirmed = await askGenerationOptionsDialog(countPages(doc.nodes) || 1);
-      if (!confirmed) return;
-      instruction = confirmed.instruction;
-      syncNavCheck.checked = confirmed.syncNav;
+    if (scope === "all") {
+      const allPages = collectPageNodes(doc.nodes);
+      const missingPages = allPages.filter((n) => {
+        const key = (n.page || "").replace(/^\/+/, "");
+        return !key || !pageStates[key]?.exists;
+      });
+      const checkedPages = allPages.filter((n) => selectedPageIds.has(n.id));
+
+      if (useAi && !retryFeedback) {
+        const confirmed = await askGenerationOptionsDialog(
+          allPages.length || 1,
+          missingPages.length,
+          checkedPages.length,
+        );
+        if (!confirmed) return;
+        instruction = confirmed.instruction;
+        syncNavEnabled = confirmed.syncNav;
+        if (confirmed.targetMode === "missing") {
+          await runSelectedPagesGeneration(missingPages, true, instruction);
+          return;
+        }
+        if (confirmed.targetMode === "selected") {
+          await runSelectedPagesGeneration(checkedPages, true, instruction);
+          return;
+        }
+        if (allPages.length > 12) {
+          await runSelectedPagesGeneration(allPages, true, instruction);
+          return;
+        }
+      } else if (!useAi && allPages.length > 12) {
+        await runSelectedPagesGeneration(allPages, false, "");
+        return;
+      }
     }
 
     setBusyState(
       true,
-      useAi ? "アウトラインからマニュアル原稿をAI生成しています…" : "見出し骨格を作成しています…",
+      useAi ? "AIで原稿を生成しています…" : "見出し骨格を作成しています…",
     );
 
     const progressTimer = useAi
@@ -1368,7 +2636,6 @@ export function setupOutlineEditor(
       setBusyState(false, "生成結果を確認してください");
       updateToolbarCounts();
 
-      // Single existing page or single section -> go straight into Studio's hunk-by-hunk Diff Review!
       if (items.length === 1 && items[0].exists) {
         const single = items[0];
         const decision = await reviewSelection(
@@ -1384,14 +2651,13 @@ export function setupOutlineEditor(
           return;
         }
         if (decision.action !== "adopt") {
-          saveStateBadge.textContent = "生成結果の反映をキャンセルしました";
+          saveStateBadge.textContent = "反映をキャンセルしました";
           return;
         }
         await saveAdoptedSinglePage(root, single, decision.content);
         return;
       }
 
-      // Multi-page or new page -> open dedicated Generation Review & Diff Selection Dialog
       await openBatchGenerationReviewDialog(root, items, useAi);
     } catch (error) {
       const msg = formatErr(error);
@@ -1412,14 +2678,30 @@ export function setupOutlineEditor(
 
   function askGenerationOptionsDialog(
     pageCount: number,
-  ): Promise<{ instruction: string; syncNav: boolean } | null> {
+    missingCount: number,
+    selectedCount: number,
+  ): Promise<{ instruction: string; syncNav: boolean; targetMode: "all" | "missing" | "selected" } | null> {
     const { dialog, body } = featureDialog("アウトラインからマニュアルをAI生成");
     dialog.id = "outline-generate-options-dialog";
     dialog.dataset.dialogInitialWidth = "540";
 
     const desc = document.createElement("p");
     desc.className = "muted";
-    desc.textContent = `現在のアウトライン（対象 ${pageCount} ページ）を元にAIがMarkdown原稿を作成します。保存前にプレビューと既存原稿との差分（Diff）を確認できます。`;
+    desc.textContent = `現在のアウトライン（全 ${pageCount} ページ）を元にAIがMarkdown原稿を作成します。保存前にプレビューと既存原稿との差分（Diff）を確認できます。`;
+
+    const scopeLabel = document.createElement("label");
+    scopeLabel.textContent = "生成対象のページ";
+    const scopeSelect = document.createElement("select");
+    scopeSelect.id = "outline-generate-target-mode";
+    scopeSelect.add(new Option(`すべてのページ（${pageCount}ページ）`, "all"));
+    if (missingCount > 0) {
+      scopeSelect.add(new Option(`原稿未作成のページのみ（${missingCount}ページ）`, "missing"));
+    }
+    if (selectedCount > 0) {
+      scopeSelect.add(new Option(`選択したページのみ（${selectedCount}ページ）`, "selected"));
+      scopeSelect.value = "selected";
+    }
+    scopeLabel.append(scopeSelect);
 
     const instLabel = document.createElement("label");
     instLabel.textContent = "AIへの追加執筆指示（任意）";
@@ -1434,7 +2716,7 @@ export function setupOutlineEditor(
     navLabel.className = "setting-checkbox";
     const navCb = document.createElement("input");
     navCb.type = "checkbox";
-    navCb.checked = syncNavCheck.checked;
+    navCb.checked = syncNavEnabled;
     const navSpan = document.createElement("span");
     navSpan.textContent = "公開サイト目次（nav）にもアウトラインの章・ページ順を反映する";
     navLabel.append(navCb, navSpan);
@@ -1451,14 +2733,18 @@ export function setupOutlineEditor(
     runBtn.textContent = "原稿案を生成する";
     actions.append(cancelBtn, runBtn);
 
-    body.append(desc, instLabel, navLabel, actions);
+    body.append(desc, scopeLabel, instLabel, navLabel, actions);
     instInput.focus();
 
     return new Promise((resolve) => {
-      let result: { instruction: string; syncNav: boolean } | null = null;
+      let result: { instruction: string; syncNav: boolean; targetMode: "all" | "missing" | "selected" } | null = null;
       cancelBtn.onclick = () => dialog.close();
       runBtn.onclick = () => {
-        result = { instruction: instInput.value.trim(), syncNav: navCb.checked };
+        result = {
+          instruction: instInput.value.trim(),
+          syncNav: navCb.checked,
+          targetMode: scopeSelect.value as "all" | "missing" | "selected",
+        };
         dialog.close();
       };
       dialog.addEventListener("close", () => resolve(result), { once: true });
@@ -1477,14 +2763,14 @@ export function setupOutlineEditor(
       candidate.existing_content,
     );
     if (appliedInOpenEditor) {
-      await persistOutline(root, cloneDoc(doc), syncNavCheck.checked);
+      await persistOutline(root, cloneDoc(doc), syncNavEnabled);
     } else {
       const applyRaw = await options.rpc(
         "outline-apply-pages",
         {
           pages: [{ page: pageRel, content: adoptedContent, revision: candidate.existing_revision }],
           outline: cloneDoc(doc),
-          sync_nav: syncNavCheck.checked,
+          sync_nav: syncNavEnabled,
         },
         root,
       );
@@ -1498,7 +2784,7 @@ export function setupOutlineEditor(
       await options.openPageInEditor(pageRel);
     }
     renderTree();
-    saveStateBadge.textContent = `${pageRel} に反映しました`;
+    saveStateBadge.textContent = `${pageRel} に反映済み`;
     options.reportStatus(`${pageRel} にアウトライン生成原稿を反映しました。`);
   }
 
@@ -1543,7 +2829,7 @@ export function setupOutlineEditor(
     syncLabel.className = "setting-checkbox";
     const syncCb = document.createElement("input");
     syncCb.type = "checkbox";
-    syncCb.checked = syncNavCheck.checked;
+    syncCb.checked = syncNavEnabled;
     const syncText = document.createElement("span");
     syncText.textContent = "公開目次（nav）も更新する";
     syncLabel.append(syncCb, syncText);
@@ -1716,14 +3002,14 @@ export function setupOutlineEditor(
             } else {
               await persistOutline(root, cloneDoc(doc), syncCb.checked);
             }
-            syncNavCheck.checked = syncCb.checked;
+            syncNavEnabled = syncCb.checked;
             await options.refreshWorkspace();
             const firstSaved = toSave[0].page;
             if (firstSaved !== handledOpenPage) {
               await options.openPageInEditor(firstSaved);
             }
             renderTree();
-            saveStateBadge.textContent = `${toSave.length} ページを保存しました`;
+            saveStateBadge.textContent = `${toSave.length} 頁保存済み`;
             options.reportStatus(`${toSave.length} ページの原稿を保存して開きました。`);
             dialog.close();
           } catch (error) {
@@ -1744,18 +3030,11 @@ export function setupOutlineEditor(
   };
   saveNowBtn.onclick = () => {
     const root = options.getProjectRoot();
-    if (root) void persistOutline(root, cloneDoc(doc), syncNavCheck.checked);
+    if (root) void persistOutline(root, cloneDoc(doc), syncNavEnabled);
   };
   addPageBtn.onclick = () => addTopNode("page");
-  addSectionBtn.onclick = () => addTopNode("section");
   undoOutlineBtn.onclick = performUndo;
   redoOutlineBtn.onclick = performRedo;
-  foldAllBtn.onclick = () => setAllCollapsed(true);
-  expandAllBtn.onclick = () => setAllCollapsed(false);
-  aiSuggestBtn.onclick = openAiSuggestDialog;
-  importExistingBtn.onclick = () => void handleImportExisting();
-  starterTemplateBtn.onclick = () => void applyStarterTemplate();
-  skeletonGenerateBtn.onclick = () => void runManuscriptGeneration("all", undefined, false);
   aiGenerateAllBtn.onclick = () => void runManuscriptGeneration("all", undefined, true);
 
   async function refresh(): Promise<void> {
@@ -1792,10 +3071,11 @@ export function setupOutlineEditor(
         undoStack = [];
         redoStack = [];
         expandedNotes = new Set();
+        selectedPageIds = new Set();
         clearRecovery();
         doc = cloneDoc(parsed.outline);
         titleInput.value = doc.title;
-        saveStateBadge.textContent = parsed.exists ? "保存済み" : "新規アウトライン";
+        saveStateBadge.textContent = parsed.exists ? "保存済み" : "新規";
       }
       renderTree();
     } catch (error) {

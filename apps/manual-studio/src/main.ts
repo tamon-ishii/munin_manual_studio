@@ -442,7 +442,7 @@ async function restoreManualStudioAfterCapture(force = false): Promise<void> {
 }
 async function rpc(action: string, options: Record<string, unknown> = {}, root = projectRoot): Promise<string> {
   const mergedOptions = { ...options };
-  const aiActions = new Set(["proofread-text", "fact-check", "manuscript-fact-check", "impact-analysis", "operation-draft-generate", "derivative-generate", "translation-diff-plan", "translation-apply", "outline-ai-suggest", "outline-generate-manuscript"]);
+  const aiActions = new Set(["proofread-text", "fact-check", "manuscript-fact-check", "impact-analysis", "operation-draft-generate", "derivative-generate", "translation-diff-plan", "translation-apply", "outline-ai-suggest", "outline-ai-review", "outline-generate-manuscript"]);
   if (aiActions.has(action) && mergedOptions.api_key === undefined) {
     mergedOptions.api_key = root === projectRoot ? readAiCredential(root, workspace?.config.endpoint_url || "") : "";
   }
@@ -1427,7 +1427,7 @@ const previewScheduler = new PreviewScheduler<PreviewSnapshot>({
   error: error => { previewRequestPending = false; previewNavigator.setStatus('error', String(error)); status(`プレビュー: ${String(error)}`, true); },
 });
 function renderPreview(force = false): Promise<void> { return previewScheduler.request(force); }
-let manuscriptOutline: { refresh: () => void } | null = null;
+let manuscriptOutline: { refresh: () => void; updateActive?: () => void } | null = null;
 function updateCursor(): void {
   const hasDoc = Boolean(documentState && !activeImageTab);
   const cursorEl = element("cursor-position");
@@ -4416,6 +4416,7 @@ const manuscriptToolOptions:ManuscriptToolsOptions={
     if(preferredEditorView==='preview'){preferredEditorView='edit';applyEditorView();}
     switchToSourceWithReturnBanner();jumpToSource(editor,start,end);
   },
+  cursorOffset:()=>editor.selectionStart??0,
   applyContent:(next,expected)=>{
     if(!sameOwner(manuscriptOwner(),expected))throw new Error('原稿が変更されています。操作をやり直してください。');
     showDocumentView();chooseTab('editor');
@@ -4474,6 +4475,34 @@ if (outlinePanelEl) {
       showDocumentView();
       chooseTab('editor');
       layoutManager?.focusPanel('editor');
+    },
+    openPageHeadingInEditor: async (relativePage, start, end) => {
+      const cleanPage = toDocsRelativePage(relativePage);
+      await manuscriptToolOptions.navigate(cleanPage, start, end);
+      layoutManager?.focusPanel('editor');
+    },
+    listProjectAssets: () => {
+      const entries = workspace?.project_entries || [];
+      return entries
+        .filter((e) => !e.directory && /\.(png|jpe?g|webp|gif|svg)$/i.test(e.path))
+        .map((e) => toDocsRelativePage(e.path));
+    },
+    moveExistingPageFile: async (fromRelPage, toRelPage) => {
+      const root = projectRoot;
+      if (!root) return false;
+      const source = manuscriptPagePath(toDocsRelativePage(fromRelPage));
+      const destination = manuscriptPagePath(toDocsRelativePage(toRelPage));
+      const plan = JSON.parse(
+        await rpc('project-move-file', { json: { source, destination } }, root),
+      ) as { source: string; destination: string; token: string };
+      await rpc(
+        'project-move-file',
+        { json: { source: plan.source, destination: plan.destination, token: plan.token, apply: true } },
+        root,
+      );
+      await refreshWorkspace(false, false);
+      status(`${destination} へファイルを移動し、関連リンクを更新しました。`);
+      return true;
     },
     applyAdoptedContentToOpenEditor: async (pageRel, nextContent, beforeContent) => {
       if (!documentState || activeImageTab) return false;

@@ -910,10 +910,28 @@ pub fn request(request: serde_json::Value) -> Result<String, String> {
             )
         }),
         "outline-import-existing" => Some(outline_authoring::import_existing_outline(project)),
+        "outline-import-page" => Some(outline_authoring::import_single_page_outline(
+            project,
+            options["page"].as_str().unwrap_or(""),
+        )),
         "outline-template" => Some(outline_authoring::build_starter_template(
             project,
             options["topic"].as_str(),
+            options["preset"].as_str(),
         )),
+        "outline-ai-review" => Some({
+            let current = if options["outline"].is_null() || options["outline"].is_boolean() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value::<outline_authoring::OutlineDocument>(
+                        options["outline"].clone(),
+                    )
+                    .map_err(|e| format!("アウトラインの形式が不正です: {e}"))?,
+                )
+            };
+            outline_authoring::review_outline(project, current)
+        }),
         "outline-ai-suggest" => Some({
             let current = if options["outline"].is_null() || options["outline"].is_boolean() {
                 None
