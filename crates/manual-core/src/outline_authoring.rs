@@ -1141,6 +1141,421 @@ pub fn add_children_from_mcp(
     }))
 }
 
+fn normalize_mindmap_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "section" | "theme" | "テーマ" => "section",
+        "page" | "topic" | "トピック" => "page",
+        "point" | "memo" | "メモ" => "point",
+        _ => "heading",
+    }
+}
+
+fn parse_mindmap_style(val: &Value) -> Option<OutlineNodeStyle> {
+    if val.is_null() {
+        return None;
+    }
+    serde_json::from_value::<OutlineNodeStyle>(val.clone())
+        .ok()
+        .and_then(|s| sanitize_node_style(Some(s)))
+}
+
+fn merge_appearance_keeping_pos(
+    existing: Option<OutlineNodeStyle>,
+    incoming: Option<OutlineNodeStyle>,
+) -> Option<OutlineNodeStyle> {
+    let x = existing.as_ref().and_then(|s| s.x);
+    let y = existing.as_ref().and_then(|s| s.y);
+    sanitize_node_style(Some(OutlineNodeStyle {
+        border_color: incoming.as_ref().and_then(|s| s.border_color.clone()),
+        bg_color: incoming.as_ref().and_then(|s| s.bg_color.clone()),
+        text_color: incoming.as_ref().and_then(|s| s.text_color.clone()),
+        font_size: incoming.as_ref().and_then(|s| s.font_size.clone()),
+        card_size: incoming.as_ref().and_then(|s| s.card_size.clone()),
+        x,
+        y,
+    }))
+}
+
+fn patch_mindmap_style(
+    existing: Option<OutlineNodeStyle>,
+    patch_val: &Value,
+) -> Option<OutlineNodeStyle> {
+    let Some(obj) = patch_val.as_object() else {
+        return existing;
+    };
+    let mut base = existing.unwrap_or_default();
+    if let Some(v) = obj.get("border_color") {
+        base.border_color = v.as_str().map(str::to_string);
+    }
+    if let Some(v) = obj.get("bg_color") {
+        base.bg_color = v.as_str().map(str::to_string);
+    }
+    if let Some(v) = obj.get("text_color") {
+        base.text_color = v.as_str().map(str::to_string);
+    }
+    if let Some(v) = obj.get("font_size") {
+        base.font_size = v.as_str().map(str::to_string);
+    }
+    if let Some(v) = obj.get("card_size") {
+        base.card_size = v.as_str().map(str::to_string);
+    }
+    if let Some(v) = obj.get("x") {
+        base.x = v.as_i64().map(|n| n as i32);
+    }
+    if let Some(v) = obj.get("y") {
+        base.y = v.as_i64().map(|n| n as i32);
+    }
+    sanitize_node_style(Some(base))
+}
+
+fn convert_mindmap_node(raw: &Value) -> OutlineNode {
+    let id = raw["id"].as_str().unwrap_or("").trim().to_string();
+    let title = raw["title"].as_str().unwrap_or("").trim().to_string();
+    let note = raw["note"].as_str().unwrap_or("").trim().to_string();
+    let kind = normalize_mindmap_kind(raw["kind"].as_str().unwrap_or("topic")).to_string();
+    let status = raw["status"].as_str().unwrap_or("").trim().to_string();
+    let collapsed = raw["collapsed"].as_bool().unwrap_or(false);
+    let tags = raw["tags"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let style = parse_mindmap_style(&raw["style"]);
+    let children = raw["children"]
+        .as_array()
+        .map(|arr| arr.iter().map(convert_mindmap_node).collect())
+        .unwrap_or_default();
+    OutlineNode {
+        id,
+        title,
+        note,
+        kind,
+        page: None,
+        collapsed,
+        status,
+        assets: Vec::new(),
+        tags,
+        style,
+        children,
+    }
+}
+
+fn load_outline_doc(root: &Path) -> Result<OutlineDocument, String> {
+    let loaded = read_outline(root)?;
+    serde_json::from_value(loaded["outline"].clone())
+        .map_err(|e| format!("マインドマップを読み込めません: {e}"))
+}
+
+fn find_node_mut<'a>(nodes: &'a mut [OutlineNode], id: &str) -> Option<&'a mut OutlineNode> {
+    for node in nodes.iter_mut() {
+        if node.id == id {
+            return Some(node);
+        }
+        if let Some(found) = find_node_mut(&mut node.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn contains_node_id(node: &OutlineNode, target_id: &str) -> bool {
+    if node.id == target_id {
+        return true;
+    }
+    node.children.iter().any(|c| contains_node_id(c, target_id))
+}
+
+fn remove_node_by_id(nodes: &mut Vec<OutlineNode>, id: &str) -> Option<OutlineNode> {
+    if let Some(idx) = nodes.iter().position(|n| n.id == id) {
+        return Some(nodes.remove(idx));
+    }
+    for node in nodes.iter_mut() {
+        if let Some(removed) = remove_node_by_id(&mut node.children, id) {
+            return Some(removed);
+        }
+    }
+    None
+}
+
+fn insert_node_relative(
+    nodes: &mut Vec<OutlineNode>,
+    target_id: &str,
+    position: &str,
+    moving: OutlineNode,
+) -> Result<(), OutlineNode> {
+    if let Some(idx) = nodes.iter().position(|n| n.id == target_id) {
+        match position {
+            "before" => nodes.insert(idx, moving),
+            "after" => nodes.insert(idx + 1, moving),
+            _ => {
+                nodes[idx].collapsed = false;
+                nodes[idx].children.push(moving);
+            }
+        }
+        return Ok(());
+    }
+    let mut pending = Some(moving);
+    for node in nodes.iter_mut() {
+        let item = pending.take().unwrap();
+        match insert_node_relative(&mut node.children, target_id, position, item) {
+            Ok(()) => return Ok(()),
+            Err(returned) => pending = Some(returned),
+        }
+    }
+    Err(pending.unwrap())
+}
+
+pub fn mindmap_save_from_mcp(
+    root: &Path,
+    title: &str,
+    raw_root_style: &Value,
+    raw_nodes: &[Value],
+) -> Result<Value, String> {
+    let nodes: Vec<OutlineNode> = raw_nodes.iter().map(convert_mindmap_node).collect();
+    let doc = OutlineDocument {
+        version: 1,
+        title: title.to_string(),
+        updated_at: utc_now(),
+        root_style: parse_mindmap_style(raw_root_style),
+        nodes,
+    };
+    save_outline(root, doc, false)
+}
+
+pub fn mindmap_add_nodes_from_mcp(
+    root: &Path,
+    parent_id: Option<&str>,
+    raw_nodes: &[Value],
+) -> Result<Value, String> {
+    if raw_nodes.is_empty() {
+        return Err("nodes には1件以上のノードを指定してください。".into());
+    }
+    let mut doc = load_outline_doc(root)?;
+    let mut seen = BTreeSet::new();
+    collect_existing_ids(&doc.nodes, &mut seen);
+    let mut counter = seen.len() + 1;
+    let mut created = Vec::with_capacity(raw_nodes.len());
+    for raw in raw_nodes {
+        let converted = convert_mindmap_node(raw);
+        created.push(sanitize_node(root, converted, &mut seen, &mut counter, false)?);
+    }
+
+    let pid = parent_id.map(str::trim).filter(|s| !s.is_empty() && *s != "root");
+    if let Some(target_id) = pid {
+        let target = find_node_mut(&mut doc.nodes, target_id)
+            .ok_or("指定された parent_id のノードが見つかりません。")?;
+        target.collapsed = false;
+        target.children.extend(created.iter().cloned());
+    } else {
+        doc.nodes.extend(created.iter().cloned());
+    }
+
+    let saved = save_outline(root, doc, false)?;
+    Ok(json!({
+        "added_count": created.len(),
+        "parent_id": pid.unwrap_or("root"),
+        "added_nodes": created,
+        "outline": saved["outline"],
+    }))
+}
+
+pub fn mindmap_update_node_from_mcp(root: &Path, request: &Value) -> Result<Value, String> {
+    let node_id = request["node_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("node_id を指定してください。")?;
+    let mut doc = load_outline_doc(root)?;
+
+    if node_id == "root" {
+        if let Some(title) = request["title"].as_str() {
+            doc.title = title.to_string();
+        }
+        if request["reset_style"].as_bool() == Some(true) {
+            doc.root_style = merge_appearance_keeping_pos(doc.root_style, None);
+        } else if request.get("style").is_some() {
+            doc.root_style = patch_mindmap_style(doc.root_style, &request["style"]);
+        }
+        let saved = save_outline(root, doc, false)?;
+        return Ok(json!({
+            "updated_id": "root",
+            "outline": saved["outline"],
+        }));
+    }
+
+    let target = find_node_mut(&mut doc.nodes, node_id)
+        .ok_or("指定された node_id のノードが見つかりません。")?;
+
+    if let Some(title) = request["title"].as_str() {
+        target.title = title.to_string();
+    }
+    if let Some(note) = request["note"].as_str() {
+        target.note = note.to_string();
+    }
+    if let Some(kind) = request["kind"].as_str() {
+        target.kind = normalize_mindmap_kind(kind).to_string();
+    }
+    if let Some(status) = request["status"].as_str() {
+        target.status = status.trim().to_string();
+    }
+    if let Some(collapsed) = request["collapsed"].as_bool() {
+        target.collapsed = collapsed;
+    }
+    if let Some(tags_arr) = request["tags"].as_array() {
+        target.tags = tags_arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(add_arr) = request["add_tags"].as_array() {
+        for v in add_arr.iter().filter_map(|v| v.as_str().map(str::trim)) {
+            if !v.is_empty() && !target.tags.iter().any(|t| t == v) {
+                target.tags.push(v.to_string());
+            }
+        }
+    }
+    if let Some(rm_arr) = request["remove_tags"].as_array() {
+        let rm_set: BTreeSet<&str> = rm_arr.iter().filter_map(|v| v.as_str().map(str::trim)).collect();
+        target.tags.retain(|t| !rm_set.contains(t.as_str()));
+    }
+    if request["reset_style"].as_bool() == Some(true) {
+        target.style = merge_appearance_keeping_pos(target.style.clone(), None);
+    } else if request.get("style").is_some() {
+        target.style = patch_mindmap_style(target.style.clone(), &request["style"]);
+    }
+
+    let saved = save_outline(root, doc, false)?;
+    Ok(json!({
+        "updated_id": node_id,
+        "outline": saved["outline"],
+    }))
+}
+
+pub fn mindmap_move_nodes_from_mcp(
+    root: &Path,
+    node_ids: &[String],
+    target_id: &str,
+    position: &str,
+) -> Result<Value, String> {
+    if node_ids.is_empty() {
+        return Err("node_ids には1件以上のIDを指定してください。".into());
+    }
+    let pos = match position.trim() {
+        "before" | "after" | "inside" => position.trim(),
+        _ => "inside",
+    };
+    let mut doc = load_outline_doc(root)?;
+    let target_trim = target_id.trim();
+    if target_trim.is_empty() {
+        return Err("target_id を指定してください（トップレベルへ移動する場合は \"root\"）。".into());
+    }
+
+    let mut moved_count = 0usize;
+    let ordered: Vec<&String> = if pos == "after" {
+        node_ids.iter().rev().collect()
+    } else {
+        node_ids.iter().collect()
+    };
+
+    for sid in ordered {
+        let sid = sid.trim();
+        if sid.is_empty() || sid == target_trim {
+            continue;
+        }
+        let Some(node) = remove_node_by_id(&mut doc.nodes, sid) else {
+            return Err(format!("移動元のノードが見つかりません: {sid}"));
+        };
+        if target_trim != "root" && contains_node_id(&node, target_trim) {
+            return Err(format!("ノード {sid} を自身または配下のノード {target_trim} へ移動できません。"));
+        }
+        if target_trim == "root" {
+            doc.nodes.push(node);
+        } else if insert_node_relative(&mut doc.nodes, target_trim, pos, node).is_err() {
+            return Err(format!("移動先のノードが見つかりません: {target_trim}"));
+        }
+        moved_count += 1;
+    }
+
+    let saved = save_outline(root, doc, false)?;
+    Ok(json!({
+        "moved_count": moved_count,
+        "target_id": target_trim,
+        "position": pos,
+        "outline": saved["outline"],
+    }))
+}
+
+pub fn mindmap_delete_nodes_from_mcp(root: &Path, node_ids: &[String]) -> Result<Value, String> {
+    if node_ids.is_empty() {
+        return Err("node_ids には1件以上のIDを指定してください。".into());
+    }
+    let mut doc = load_outline_doc(root)?;
+    let mut deleted = Vec::new();
+    for id in node_ids {
+        let id = id.trim();
+        if id.is_empty() || id == "root" {
+            continue;
+        }
+        if remove_node_by_id(&mut doc.nodes, id).is_some() {
+            deleted.push(id.to_string());
+        }
+    }
+    if deleted.is_empty() {
+        return Err("削除対象のノードが見つかりませんでした。".into());
+    }
+    let saved = save_outline(root, doc, false)?;
+    Ok(json!({
+        "deleted_ids": deleted,
+        "outline": saved["outline"],
+    }))
+}
+
+pub fn mindmap_style_by_kind_from_mcp(
+    root: &Path,
+    kind: &str,
+    raw_style: &Value,
+    reset: bool,
+) -> Result<Value, String> {
+    let mut doc = load_outline_doc(root)?;
+    let incoming = if reset { None } else { parse_mindmap_style(raw_style) };
+    let kind_trim = kind.trim().to_ascii_lowercase();
+    let mut updated_count = 0usize;
+
+    if kind_trim == "root" || kind_trim == "中心テーマ" {
+        doc.root_style = merge_appearance_keeping_pos(doc.root_style, incoming);
+        updated_count = 1;
+    } else {
+        let norm_kind = normalize_mindmap_kind(&kind_trim);
+        fn apply_rec(
+            nodes: &mut [OutlineNode],
+            target_kind: &str,
+            incoming: &Option<OutlineNodeStyle>,
+            count: &mut usize,
+        ) {
+            for node in nodes.iter_mut() {
+                if node.kind == target_kind {
+                    node.style = merge_appearance_keeping_pos(node.style.clone(), incoming.clone());
+                    *count += 1;
+                }
+                apply_rec(&mut node.children, target_kind, incoming, count);
+            }
+        }
+        apply_rec(&mut doc.nodes, norm_kind, &incoming, &mut updated_count);
+    }
+
+    let saved = save_outline(root, doc, false)?;
+    Ok(json!({
+        "kind": kind_trim,
+        "updated_count": updated_count,
+        "outline": saved["outline"],
+    }))
+}
+
 pub fn propose_draft_to_file(
     root: &Path,
     draft_path: &Path,

@@ -312,6 +312,9 @@ fn tools(insertion: bool, draft_mode: bool) -> Vec<Value> {
         tool("outline-generate-skeleton", "Generate deterministic Markdown heading skeleton drafts from the current outline without calling an LLM.",
             json!({"scope":{"type":"string","description":"all, page, or section"},"target_id":{"type":"string"}}),
             &[]),
+        tool("mindmap-read", "Read the current project mind map (.munin/outline.json), including center theme title, root_style, and hierarchical nodes (theme/topic/subtopic/memo) with tags and styles.",
+            json!({}),
+            &[]),
     ]);
     if draft_mode {
         tools.extend([
@@ -344,6 +347,53 @@ fn tools(insertion: bool, draft_mode: bool) -> Vec<Value> {
                     "children":{"type":"array","items":{"type":"object"},"description":"Child items to append"}
                 }),
                 &["target_id","children"]),
+            tool("mindmap-save", "Save the entire project mind map (center theme title, optional root_style, and hierarchical nodes) to .munin/outline.json.",
+                json!({
+                    "title":{"type":"string","description":"Center theme title"},
+                    "root_style":{"type":"object","description":"Optional style for root node (border_color, bg_color, text_color, font_size: sm|md|lg, card_size: sm|md|lg, x, y)"},
+                    "nodes":{"type":"array","items":{"type":"object"},"description":"Top-level mind map nodes (kind: theme|topic|subtopic|memo or section|page|heading|point, title, note, status, tags, style, children)"}
+                }),
+                &["title","nodes"]),
+            tool("mindmap-add-nodes", "Add one or more mind map nodes under parent_id (omit or pass \"root\" for top-level) and save .munin/outline.json.",
+                json!({
+                    "parent_id":{"type":"string","description":"Parent node ID, or \"root\" / omitted for top-level"},
+                    "nodes":{"type":"array","items":{"type":"object"},"description":"Nodes to add (kind: theme|topic|subtopic|memo, title, note, status, tags, style, children)"}
+                }),
+                &["nodes"]),
+            tool("mindmap-update-node", "Partially update a mind map node (or \"root\" for center theme): title, note, kind, status, tags/add_tags/remove_tags, style (colors, sizes, free x/y), or reset_style.",
+                json!({
+                    "node_id":{"type":"string","description":"Target node ID, or \"root\" for center theme"},
+                    "title":{"type":"string"},
+                    "note":{"type":"string"},
+                    "kind":{"type":"string","description":"theme|topic|subtopic|memo (or section|page|heading|point)"},
+                    "status":{"type":"string","description":"empty, todo, draft, review, or done"},
+                    "collapsed":{"type":"boolean"},
+                    "tags":{"type":"array","items":{"type":"string"},"description":"Replace all tags"},
+                    "add_tags":{"type":"array","items":{"type":"string"},"description":"Tags to add (e.g. important, screenshot, check, updated, warning)"},
+                    "remove_tags":{"type":"array","items":{"type":"string"},"description":"Tags to remove"},
+                    "style":{"type":"object","description":"Partial style fields to merge (border_color, bg_color, text_color, font_size, card_size, x, y)"},
+                    "reset_style":{"type":"boolean","description":"Reset colors/sizes while preserving free x/y coordinates"}
+                }),
+                &["node_id"]),
+            tool("mindmap-move-nodes", "Move one or more mind map nodes before/inside/after target_id (or to \"root\" for top-level) and save .munin/outline.json.",
+                json!({
+                    "node_ids":{"type":"array","items":{"type":"string"},"description":"Node IDs to move"},
+                    "target_id":{"type":"string","description":"Destination node ID, or \"root\" for top-level"},
+                    "position":{"type":"string","description":"before, inside (default), or after"}
+                }),
+                &["node_ids","target_id"]),
+            tool("mindmap-delete-nodes", "Delete one or more mind map nodes by ID and save .munin/outline.json.",
+                json!({
+                    "node_ids":{"type":"array","items":{"type":"string"},"description":"Node IDs to delete"}
+                }),
+                &["node_ids"]),
+            tool("mindmap-style-by-kind", "Apply a shared appearance style (colors and sizes) to all mind map nodes of a given kind (root, theme, topic, subtopic, or memo), preserving free x/y positions.",
+                json!({
+                    "kind":{"type":"string","description":"root, theme (section), topic (page), subtopic (heading), or memo (point)"},
+                    "style":{"type":"object","description":"Appearance style (border_color, bg_color, text_color, font_size, card_size)"},
+                    "reset":{"type":"boolean","description":"When true, reset appearance to default for all nodes of this kind"}
+                }),
+                &["kind"]),
         ]);
     }
     tools
@@ -454,7 +504,7 @@ fn call_tool(
         "project-overview" => crate::project_dashboard::overview(root),
         "translation-diff-plan" => crate::derivative::translation_diff_plan(root, request["source_page"].as_str().unwrap(), request["target_page"].as_str().unwrap(), request["base_ref"].as_str(), request["target_language"].as_str(), false),
         "find-images" => find_images(root, request["query"].as_str().unwrap_or_default()),
-        "outline-read" => crate::outline_authoring::read_outline(root),
+        "outline-read" | "mindmap-read" => crate::outline_authoring::read_outline(root),
         "outline-context" => crate::outline_authoring::collect_outline_context(root, request["query"].as_str()),
         "outline-import-existing" => {
             let imported = crate::outline_authoring::import_existing_outline(root);
@@ -492,6 +542,43 @@ fn call_tool(
             root,
             request["target_id"].as_str().unwrap_or(""),
             request["children"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+        ),
+        "mindmap-save" => crate::outline_authoring::mindmap_save_from_mcp(
+            root,
+            request["title"].as_str().unwrap_or(""),
+            &request["root_style"],
+            request["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+        ),
+        "mindmap-add-nodes" => crate::outline_authoring::mindmap_add_nodes_from_mcp(
+            root,
+            request["parent_id"].as_str(),
+            request["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+        ),
+        "mindmap-update-node" => crate::outline_authoring::mindmap_update_node_from_mcp(root, &request),
+        "mindmap-move-nodes" => {
+            let ids: Vec<String> = request["node_ids"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            crate::outline_authoring::mindmap_move_nodes_from_mcp(
+                root,
+                &ids,
+                request["target_id"].as_str().unwrap_or(""),
+                request["position"].as_str().unwrap_or("inside"),
+            )
+        }
+        "mindmap-delete-nodes" => {
+            let ids: Vec<String> = request["node_ids"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            crate::outline_authoring::mindmap_delete_nodes_from_mcp(root, &ids)
+        }
+        "mindmap-style-by-kind" => crate::outline_authoring::mindmap_style_by_kind_from_mcp(
+            root,
+            request["kind"].as_str().unwrap_or(""),
+            &request["style"],
+            request["reset"].as_bool().unwrap_or(false),
         ),
         "outline-propose-draft" => match draft_path {
             Some(path) => crate::outline_authoring::propose_draft_to_file(
@@ -942,5 +1029,113 @@ mod tests {
         let add_payload: Value =
             serde_json::from_str(add_responses[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(add_payload["added_count"], 1);
+    }
+
+    #[test]
+    fn mcp_mindmap_crud_move_and_style_roundtrip() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(
+            root.join("manual_setting.json"),
+            r#"{"docs":"docs","output":"published","assets":"docs/assets","targets":["docs"]}"#,
+        )
+        .unwrap();
+
+        let parse_text = |resp: &Value| -> Value {
+            assert!(resp["result"]["isError"].is_null(), "unexpected error: {resp}");
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. List tools & save initial mind map with root_style and theme/topic/memo nodes
+        let r1 = run_mcp_session(
+            root,
+            None,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mindmap-save","arguments":{
+                    "title":"製品思考マップ",
+                    "root_style":{"border_color":"#3b82f6","font_size":"lg","x":100,"y":120},
+                    "nodes":[
+                        {"id":"th-1","title":"導入","kind":"theme","tags":["important"],"style":{"x":340,"y":80}},
+                        {"id":"tp-1","title":"初期設定","kind":"topic","note":"基本フロー"}
+                    ]
+                }}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mindmap-add-nodes","arguments":{
+                    "parent_id":"tp-1",
+                    "nodes":[{"id":"st-1","title":"アカウント作成","kind":"subtopic"},{"id":"mm-1","title":"スクショ候補","kind":"memo","tags":["screenshot"]}]
+                }}}),
+            ],
+        );
+        let listed = r1[1]["result"]["tools"].as_array().unwrap();
+        for expected in [
+            "mindmap-read",
+            "mindmap-save",
+            "mindmap-add-nodes",
+            "mindmap-update-node",
+            "mindmap-move-nodes",
+            "mindmap-delete-nodes",
+            "mindmap-style-by-kind",
+        ] {
+            assert!(listed.iter().any(|t| t["name"] == expected), "missing tool {expected}");
+        }
+        let saved = parse_text(&r1[2]);
+        assert_eq!(saved["outline"]["root_style"]["font_size"], "lg");
+        assert_eq!(saved["outline"]["nodes"][0]["kind"], "section");
+        assert_eq!(saved["outline"]["nodes"][1]["kind"], "page");
+        let added = parse_text(&r1[3]);
+        assert_eq!(added["added_count"], 2);
+
+        // 2. Update node (tags/style/free pos), move node, style-by-kind, delete node, read
+        let r2 = run_mcp_session(
+            root,
+            None,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mindmap-update-node","arguments":{
+                    "node_id":"tp-1",
+                    "title":"初期設定ガイド",
+                    "add_tags":["check"],
+                    "style":{"border_color":"#ef4444","x":420,"y":200}
+                }}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mindmap-move-nodes","arguments":{
+                    "node_ids":["tp-1"],
+                    "target_id":"th-1",
+                    "position":"inside"
+                }}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mindmap-style-by-kind","arguments":{
+                    "kind":"topic",
+                    "style":{"border_color":"#14b8a6","card_size":"lg"}
+                }}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mindmap-delete-nodes","arguments":{
+                    "node_ids":["mm-1"]
+                }}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mindmap-read","arguments":{}}}),
+            ],
+        );
+        let moved = parse_text(&r2[2]);
+        assert_eq!(moved["moved_count"], 1);
+        let styled = parse_text(&r2[3]);
+        assert_eq!(styled["updated_count"], 1);
+        let deleted = parse_text(&r2[4]);
+        assert_eq!(deleted["deleted_ids"], json!(["mm-1"]));
+        let final_map = parse_text(&r2[5]);
+        let theme = &final_map["outline"]["nodes"][0];
+        assert_eq!(theme["id"], "th-1");
+        let topic = &theme["children"][0];
+        assert_eq!(topic["id"], "tp-1");
+        assert_eq!(topic["title"], "初期設定ガイド");
+        assert_eq!(topic["tags"], json!(["check"]));
+        // style-by-kind updated border_color & card_size while preserving free x/y coordinates
+        assert_eq!(topic["style"]["border_color"], "#14b8a6");
+        assert_eq!(topic["style"]["card_size"], "lg");
+        assert_eq!(topic["style"]["x"], 420);
+        assert_eq!(topic["style"]["y"], 200);
+        // mm-1 was deleted, leaving only st-1 under tp-1
+        assert_eq!(topic["children"].as_array().unwrap().len(), 1);
+        assert_eq!(topic["children"][0]["id"], "st-1");
     }
 }
