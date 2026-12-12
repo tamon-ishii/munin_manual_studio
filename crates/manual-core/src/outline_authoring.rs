@@ -27,6 +27,81 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct OutlineNodeStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+}
+
+impl OutlineNodeStyle {
+    fn is_empty(&self) -> bool {
+        self.border_color.is_none()
+            && self.bg_color.is_none()
+            && self.text_color.is_none()
+            && self.font_size.is_none()
+            && self.card_size.is_none()
+            && self.x.is_none()
+            && self.y.is_none()
+    }
+}
+
+const HEX_COLOR_SHORT_LEN: usize = 3;
+const HEX_COLOR_LONG_LEN: usize = 6;
+const FREE_COORD_MIN: i32 = -20_000;
+const FREE_COORD_MAX: i32 = 20_000;
+const MAX_TAG_LENGTH: usize = 32;
+
+fn sanitize_hex_color_opt(raw: Option<String>) -> Option<String> {
+    let value = raw?.trim().to_string();
+    let hex = value.strip_prefix('#')?;
+    if (hex.len() == HEX_COLOR_SHORT_LEN || hex.len() == HEX_COLOR_LONG_LEN)
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Some(format!("#{hex}"))
+    } else {
+        None
+    }
+}
+
+fn sanitize_size_token(raw: Option<String>) -> Option<String> {
+    match raw.as_deref().map(str::trim) {
+        Some("sm") => Some("sm".to_string()),
+        Some("md") => Some("md".to_string()),
+        Some("lg") => Some("lg".to_string()),
+        _ => None,
+    }
+}
+
+fn sanitize_node_style(raw: Option<OutlineNodeStyle>) -> Option<OutlineNodeStyle> {
+    let style = raw?;
+    let cleaned = OutlineNodeStyle {
+        border_color: sanitize_hex_color_opt(style.border_color),
+        bg_color: sanitize_hex_color_opt(style.bg_color),
+        text_color: sanitize_hex_color_opt(style.text_color),
+        font_size: sanitize_size_token(style.font_size),
+        card_size: sanitize_size_token(style.card_size),
+        x: style.x.map(|v| v.clamp(FREE_COORD_MIN, FREE_COORD_MAX)),
+        y: style.y.map(|v| v.clamp(FREE_COORD_MIN, FREE_COORD_MAX)),
+    };
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OutlineNode {
     #[serde(default)]
@@ -44,6 +119,10 @@ pub struct OutlineNode {
     pub status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<OutlineNodeStyle>,
     #[serde(default)]
     pub children: Vec<OutlineNode>,
 }
@@ -56,6 +135,8 @@ pub struct OutlineDocument {
     pub title: String,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_style: Option<OutlineNodeStyle>,
     #[serde(default)]
     pub nodes: Vec<OutlineNode>,
 }
@@ -207,6 +288,14 @@ fn sanitize_node(
         .filter(|a| !a.is_empty() && seen_assets.insert(a.clone()))
         .collect();
 
+    let mut seen_tags = BTreeSet::new();
+    let tags: Vec<String> = node
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && t.len() <= MAX_TAG_LENGTH && seen_tags.insert(t.clone()))
+        .collect();
+
     Ok(OutlineNode {
         id,
         title,
@@ -216,6 +305,8 @@ fn sanitize_node(
         collapsed: node.collapsed,
         status,
         assets,
+        tags,
+        style: sanitize_node_style(node.style),
         children,
     })
 }
@@ -234,6 +325,7 @@ pub fn sanitize_document(root: &Path, mut doc: OutlineDocument) -> Result<Outlin
         title.lines().collect::<Vec<_>>().join(" ")
     };
     doc.version = 1;
+    doc.root_style = sanitize_node_style(doc.root_style);
     let mut seen_ids = BTreeSet::new();
     let mut counter = 0usize;
     let mut clean_nodes = Vec::with_capacity(doc.nodes.len());
@@ -369,6 +461,7 @@ pub fn read_outline(root: &Path) -> Result<Value, String> {
                 version: 1,
                 title,
                 updated_at: String::new(),
+                root_style: None,
                 nodes: Vec::new(),
             },
         )
@@ -547,6 +640,8 @@ fn parse_markdown_headings_into_tree(content: &str, counter: &mut usize) -> Vec<
             collapsed: false,
             status: String::new(),
             assets: Vec::new(),
+            tags: Vec::new(),
+            style: None,
             children: Vec::new(),
         };
         while let Some((top_level, _)) = stack.last() {
@@ -651,6 +746,8 @@ pub fn import_existing_outline(root: &Path) -> Result<Value, String> {
             collapsed: false,
             status: String::new(),
             assets: Vec::new(),
+            tags: Vec::new(),
+            style: None,
             children,
         })
     };
@@ -695,6 +792,8 @@ pub fn import_existing_outline(root: &Path) -> Result<Value, String> {
                 collapsed: false,
                 status: String::new(),
                 assets: Vec::new(),
+                tags: Vec::new(),
+                style: None,
                 children: vec![page_node],
             });
         }
@@ -727,6 +826,7 @@ pub fn import_existing_outline(root: &Path) -> Result<Value, String> {
                 config.mkdocs.site_name.clone()
             },
             updated_at: utc_now(),
+            root_style: None,
             nodes,
         },
     )?;
@@ -780,6 +880,8 @@ fn tpl_heading(id: &str, title: &str, note: &str) -> OutlineNode {
         collapsed: false,
         status: String::new(),
         assets: Vec::new(),
+        tags: Vec::new(),
+        style: None,
         children: Vec::new(),
     }
 }
@@ -794,6 +896,8 @@ fn tpl_page(id: &str, title: &str, note: &str, page: &str, children: Vec<Outline
         collapsed: false,
         status: "todo".into(),
         assets: Vec::new(),
+        tags: Vec::new(),
+        style: None,
         children,
     }
 }
@@ -902,6 +1006,7 @@ pub fn build_starter_template(root: &Path, topic: Option<&str>, preset: Option<&
             version: 1,
             title,
             updated_at: utc_now(),
+            root_style: None,
             nodes,
         },
     )?;
@@ -973,6 +1078,7 @@ pub fn save_outline_from_mcp(
         version: 1,
         title: title.to_string(),
         updated_at: utc_now(),
+        root_style: None,
         nodes: converted,
     };
     save_outline(root, doc, sync_nav)
@@ -1055,6 +1161,7 @@ pub fn propose_draft_to_file(
             version: 1,
             title: title.to_string(),
             updated_at: utc_now(),
+            root_style: None,
             nodes: converted,
         },
     )?;
@@ -1180,6 +1287,8 @@ fn convert_ai_node(raw: &Value, inside_page: bool) -> OutlineNode {
         collapsed: false,
         status: String::new(),
         assets: Vec::new(),
+        tags: Vec::new(),
+        style: None,
         children,
     }
 }
@@ -1377,6 +1486,7 @@ fn suggest_outline_with(
                     version: 1,
                     title: answer["title"].as_str().unwrap_or("").to_string(),
                     updated_at: utc_now(),
+                    root_style: None,
                     nodes: converted,
                 },
             )?;
@@ -2539,6 +2649,15 @@ mod tests {
             version: 1,
             title: "拡張テスト".into(),
             updated_at: String::new(),
+            root_style: Some(OutlineNodeStyle {
+                border_color: Some("#3b82f6".into()),
+                bg_color: None,
+                text_color: Some("#f8fafc".into()),
+                font_size: Some("lg".into()),
+                card_size: Some("lg".into()),
+                x: Some(120),
+                y: Some(80),
+            }),
             nodes: vec![OutlineNode {
                 id: "p1".into(),
                 title: "運用手順".into(),
@@ -2548,6 +2667,16 @@ mod tests {
                 collapsed: false,
                 status: "review".into(),
                 assets: vec!["assets/main.png".into(), "設定画面のスクショ".into()],
+                tags: vec!["important".into(), "screenshot".into()],
+                style: Some(OutlineNodeStyle {
+                    border_color: Some("#ef4444".into()),
+                    bg_color: Some("#ef4444".into()),
+                    text_color: Some("#fde047".into()),
+                    font_size: Some("lg".into()),
+                    card_size: Some("lg".into()),
+                    x: Some(420),
+                    y: Some(160),
+                }),
                 children: vec![OutlineNode {
                     id: "h1".into(),
                     title: "事前確認".into(),
@@ -2557,6 +2686,8 @@ mod tests {
                     collapsed: false,
                     status: "done".into(),
                     assets: vec!["assets/check.png".into()],
+                    tags: Vec::new(),
+                    style: None,
                     children: Vec::new(),
                 }],
             }],
@@ -2564,6 +2695,10 @@ mod tests {
         let saved = save_outline(root, doc.clone(), false).unwrap();
         assert_eq!(saved["outline"]["nodes"][0]["status"], "review");
         assert_eq!(saved["outline"]["nodes"][0]["assets"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["outline"]["nodes"][0]["tags"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["outline"]["nodes"][0]["style"]["border_color"], "#ef4444");
+        assert_eq!(saved["outline"]["nodes"][0]["style"]["font_size"], "lg");
+        assert_eq!(saved["outline"]["nodes"][0]["style"]["card_size"], "lg");
 
         let skel = generate_manuscript(root, Some(doc.clone()), "page", Some("p1"), None, false, None).unwrap();
         let md = skel["items"][0]["generated_content"].as_str().unwrap();

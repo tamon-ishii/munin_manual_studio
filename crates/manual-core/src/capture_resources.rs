@@ -692,18 +692,9 @@ pub fn resolve(root: &Path, path: &str) -> Result<String, String> {
     Ok(generate(root, &r.id, None, None)?.path)
 }
 pub fn has_private_metadata(bytes: &[u8]) -> bool {
-    [
-        "markits:operations",
-        "markits:annotations",
-        "markits:source_image",
-        "markits:base_image",
-        "markits:ui_elements",
-        "markits:crop_info",
-        "markits:operation_group",
-        "markits:capture_target",
-    ]
-    .iter()
-    .any(|key| markits::raster::extract_png_text_chunk(bytes, key).is_some())
+    markits::image_metadata::find_markits_metadata_keys(bytes)
+        .map(|keys| !keys.is_empty())
+        .unwrap_or(false)
 }
 pub fn list(root: &Path) -> Result<Value, String> {
     let usage = resources::usages(root)?;

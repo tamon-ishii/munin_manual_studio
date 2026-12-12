@@ -10,7 +10,7 @@
     </div>
   </header>
   <nav class="workspace-tabs" aria-label="作業">
-    <div class="workspace-nav-group workspace-ai-group" role="group" aria-label="原稿の操作"><button type="button" id="save-page" data-ui-icon="save" title="原稿を保存 (Ctrl/Cmd+S)">保存</button><button type="button" id="editor-screenshot-ai" data-ui-icon="camera" title="画面を撮影して登録（原稿を開いている場合はカーソル位置へ挿入）">撮影</button><button type="button" id="outline-editor-open" data-ui-icon="outline" title="マニュアル全体のアウトライン編集とAI原稿生成">アウトライン</button><button type="button" id="workspace-ai-hub-open" data-ui-icon="hub" aria-haspopup="dialog" title="操作記録から手順書・FAQ/要約の作成・多言語の差分翻訳">原稿作成支援</button><button type="button" id="reader-review" data-ui-icon="review" aria-haspopup="dialog">原稿チェック</button><button type="button" id="site-export-open" data-ui-icon="export" aria-haspopup="dialog">HTML出力</button></div>
+    <div class="workspace-nav-group workspace-ai-group" role="group" aria-label="原稿の操作"><button type="button" id="save-page" data-ui-icon="save" title="原稿を保存 (Ctrl/Cmd+S)">保存</button><button type="button" id="editor-screenshot-ai" data-ui-icon="camera" title="画面を撮影して登録（原稿を開いている場合はカーソル位置へ挿入）">撮影</button><button type="button" id="outline-editor-open" data-ui-icon="outline" title="マインドマップで思考整理し、AIでマニュアルページを作成">マインドマップ</button><button type="button" id="workspace-ai-hub-open" data-ui-icon="hub" aria-haspopup="dialog" title="操作記録から手順書・FAQ/要約の作成・多言語の差分翻訳">原稿作成支援</button><button type="button" id="reader-review" data-ui-icon="review" aria-haspopup="dialog">原稿チェック</button><button type="button" id="site-export-open" data-ui-icon="export" aria-haspopup="dialog">HTML出力</button></div>
     <div class="workspace-nav-group workspace-manage-group" role="group" aria-label="プロジェクト管理"><button type="button" id="assets-organizer-open" data-ui-icon="image" aria-haspopup="dialog" title="プロジェクト内の未使用画像を確認・削除">画像の整理</button><button type="button" id="target-application-open" data-ui-icon="application" aria-haspopup="dialog" title="撮影・変更影響の対象アプリを設定">対象アプリ設定</button></div>
   </nav>
   <div class="app-layout" id="app-layout"></div>
@@ -23,7 +23,7 @@
       <div class="page-heading"><p class="eyebrow">見出し一覧</p><span class="muted outline-hint">ドラッグで節を移動</span></div>
       <div id="manuscript-outline-list" class="manuscript-outline-list"><p class="muted">原稿を選択すると見出しが表示されます。</p></div>
     </aside>
-    <section id="panel-outline-editor" class="panel panel-outline-editor" aria-label="アウトライン"></section>
+    <section id="panel-outline-editor" class="panel panel-outline-editor" aria-label="マインドマップ"></section>
     <aside id="panel-tree" class="sidebar">
       <div class="page-heading"><p class="eyebrow">ファイルツリー <span id="tree-root-label">プロジェクト</span></p><div class="tree-heading-actions"><button type="button" id="tree-search-toggle" class="tree-search-toggle" data-ui-icon="search" aria-expanded="false" aria-controls="tree-filters" aria-label="ファイル名・パスを検索" title="ファイル名・パスを検索 (Ctrl/Cmd+P)"></button><details id="tree-create-menu" class="editor-more"><summary>＋ 作成 ▾</summary><div class="editor-more-menu"><button type="button" id="new-page" data-ui-icon="newFile">原稿を作成</button><button type="button" id="new-folder" data-ui-icon="newFolder">フォルダーを作成</button></div></details></div></div>
       <div id="tree-filters" class="tree-filters" hidden><input id="tree-search" type="search" aria-label="ファイル名・パスを検索" placeholder="ファイル名・パスを検索" /><select id="tree-filter" aria-label="ファイルの表示範囲"><option value="all">すべて</option><option value="markdown">原稿のみ</option></select></div>

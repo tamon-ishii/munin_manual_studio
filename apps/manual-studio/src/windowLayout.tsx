@@ -22,7 +22,7 @@ export const PANELS: PanelDef[] = [
   { id: "outline", name: "見出し一覧", elementId: "panel-outline" },
   { id: "capture-resources", name: "撮影リソース一覧", elementId: "panel-capture-resources" },
   { id: "editor", name: "原稿を編集", elementId: "panel-editor" },
-  { id: "outline-editor", name: "アウトライン", elementId: "panel-outline-editor" },
+  { id: "outline-editor", name: "マインドマップ", elementId: "panel-outline-editor" },
   { id: "terminal", name: "AIターミナル", elementId: "panel-terminal" },
 ];
 

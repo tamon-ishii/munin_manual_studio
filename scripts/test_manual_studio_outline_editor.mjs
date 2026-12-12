@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -13,7 +13,7 @@ const argVal = (flag) => {
 const screenshotDir = argVal("--screenshots") || process.env.MUNIN_OUTLINE_SCREENSHOT_DIR || "";
 const cargoTargetDir = argVal("--cargo-target") || process.env.CARGO_TARGET_DIR || "";
 const childEnv = cargoTargetDir ? { ...process.env, CARGO_TARGET_DIR: cargoTargetDir } : process.env;
-const root = await mkdtemp(path.join(os.tmpdir(), "munin-outline-editor-"));
+const root = await mkdtemp(path.join(os.tmpdir(), "munin-mindmap-editor-"));
 const port = 5189;
 const base = `http://127.0.0.1:${port}`;
 let server;
@@ -38,7 +38,7 @@ try {
         assets: "sub/docs/assets",
         targets: ["sub/docs"],
         connection_type: "none",
-        mkdocs: { site_name: "アウトライン検証スタジオ", exclude_unused_assets: false },
+        mkdocs: { site_name: "マインドマップ検証スタジオ", exclude_unused_assets: false },
       },
       null,
       2,
@@ -87,449 +87,259 @@ try {
 
   await page.goto(`${base}/?root=${encodeURIComponent(root)}`);
   await idle();
-  await page.locator("#outline-editor-open").waitFor({ state: "visible" });
 
-  // Verify top bar stays single-row slim (<= 40px)
-  const navHeight = await page.evaluate(() =>
-    Math.round(document.querySelector(".workspace-tabs").getBoundingClientRect().height),
-  );
-  assert.ok(navHeight <= 40, `Workspace bar should stay slim (<=40px), got ${navHeight}`);
-
-  // 1. Open Outline Editor dock panel in main area
-  await page.locator("#outline-editor-open").click();
+  // 1. Open Mind Map panel via top toolbar button
+  const openBtn = page.locator("#outline-editor-open");
+  await openBtn.waitFor({ state: "visible" });
+  assert.equal((await openBtn.textContent()).trim(), "マインドマップ");
+  await openBtn.click();
   await page.locator("#panel-outline-editor .outline-onboarding-card").waitFor({ state: "visible" });
-  await maybeShot(page, "outline-01-onboarding.png");
 
-  const openToolsItem = async (id) => {
-    await page.locator("#outline-tools-menu-btn").click();
-    await page.locator(id).click();
-  };
+  // Verify legacy list-view switch & orphan banner are completely gone
+  assert.equal(await page.locator("#outline-view-mode-switch").count(), 0);
+  assert.equal(await page.locator("#outline-orphan-banner").count(), 0);
 
-  // 2. Test AI Suggest Dialog sizing & unconfigured AI recovery flow -> opens AI settings tab
-  await openToolsItem("#outline-ai-suggest-btn");
-  const suggestDialog = page.locator("#outline-ai-suggest-dialog");
-  await suggestDialog.waitFor({ state: "visible" });
-  const suggestMetrics = await suggestDialog.evaluate((el) => ({
-    width: Math.round(el.getBoundingClientRect().width),
-    hasExpandBtn: Boolean(el.querySelector("[data-dialog-expand]")),
-  }));
-  assert.ok(
-    suggestMetrics.width >= 420 && suggestMetrics.width <= 620,
-    `Suggest dialog should have form sizing, got ${suggestMetrics.width}px`,
+  // 2. Import existing docs into Mind Map
+  await page.locator(".outline-onboarding-card button", { hasText: /既存原稿/ }).click();
+  await page.locator("#outline-map-view").waitFor({ state: "visible" });
+
+  // Verify mind map terminology (テーマ / トピック / サブトピック / メモ & 中心テーマ)
+  assert.equal(
+    await page.locator("#outline-map-view .outline-map-root-label").textContent(),
+    "中心テーマ",
   );
-  assert.equal(suggestMetrics.hasExpandBtn, false, "Form dialog should not show maximize button");
-
-  await suggestDialog.locator("#outline-ai-suggest-prompt").fill("運用担当者向けマニュアル");
-  await suggestDialog.locator("#outline-ai-suggest-submit").click();
-  await suggestDialog.locator(".outline-dialog-error-box").waitFor({ state: "visible" });
-  assert.match(await suggestDialog.locator(".outline-dialog-error-box").textContent(), /AI接続が未設定です/);
-  await maybeShot(page, "outline-03-ai-suggest-recovery.png");
-
-  // Click recovery button -> opens Settings on Text AI tab
-  await suggestDialog.getByRole("button", { name: "AI接続を設定する…" }).click();
-  await page.locator("#panel-settings[open]").waitFor({ state: "visible" });
-  assert.equal(await page.locator("#settings-tab-text-ai").getAttribute("aria-selected"), "true");
-  await page.locator('[data-close-dialog="panel-settings"]').click();
-
-  let cancelCalled = false;
-  let progressStep = 0;
-  let releaseSuggest = null;
-  let holdSuggest = true;
-  const mockSuggestion = async (route) => {
-    const request = route.request().postDataJSON();
-    if (request.action === "agent-progress-clear") {
-      progressStep = 0;
-      await route.fulfill({ json: { output: JSON.stringify({ cleared: true }) } });
-      return;
-    }
-    if (request.action === "agent-progress") {
-      progressStep += 1;
-      const logs = [
-        { time: "18:00:01", message: "Agyセッションを開始しました" },
-        { time: "18:00:02", message: "プロジェクト情報を確認しています" },
-      ];
-      if (progressStep >= 2) {
-        logs.push({ time: "18:00:03", message: "構成・内容を整理しています" });
-      }
-      await route.fulfill({ json: { output: JSON.stringify({ logs, total: logs.length }) } });
-      return;
-    }
-    if (request.action === "agent-cancel") {
-      cancelCalled = true;
-      await route.fulfill({ json: { output: JSON.stringify({ cancelled: true }) } });
-      if (releaseSuggest) {
-        const fn = releaseSuggest;
-        releaseSuggest = null;
-        fn(true);
-      }
-      return;
-    }
-    if (request.action !== "outline-ai-suggest") {
-      await route.continue();
-      return;
-    }
-    assert.equal(request.options.prompt, "運用担当者向けマニュアル");
-    if (holdSuggest) {
-      const wasCancelled = await new Promise((resolve) => {
-        releaseSuggest = resolve;
-      });
-      if (wasCancelled) {
-        await route.fulfill({
-          status: 500,
-          json: { error: "AI生成を中断しました。原稿は変更していません。" },
-        });
-        return;
-      }
-    }
-    await route.fulfill({
-      json: { output: JSON.stringify({ outline: {
-        version: 1, title: "運用ガイド", updated_at: "",
-        nodes: [{
-          id: "draft-page", kind: "page", title: "基本操作", page: "basic.md", note: "",
-          children: [{ id: "draft-heading", kind: "heading", title: "初期設定", note: "準備する項目を説明", children: [] }],
-        }],
-      } }) },
-    });
-  };
-  await page.route("**/__manual/rpc", mockSuggestion);
-
-  // Verify live progress panel & cancel button during AI draft creation
-  await openToolsItem("#outline-ai-suggest-btn");
-  await suggestDialog.locator("#outline-ai-suggest-prompt").fill("運用担当者向けマニュアル");
-  await suggestDialog.locator("#outline-ai-suggest-submit").click();
-  const progressPanel = suggestDialog.locator(".outline-ai-progress-panel");
-  await progressPanel.waitFor({ state: "visible" });
-  await page.waitForFunction(() =>
-    document.querySelector("#outline-ai-suggest-dialog .outline-ai-progress-log")?.textContent?.includes("プロジェクト情報を確認しています"),
+  const mapCards = page.locator("#outline-map-view .outline-map-card[data-node-id]");
+  const initialCount = await mapCards.count();
+  assert.ok(initialCount >= 4, `Expected >=4 mind map nodes, got ${initialCount}`);
+  assert.equal(
+    await page.locator("#outline-map-view .outline-map-kind-badge", { hasText: /^ページ$|^H2$/ }).count(),
+    0,
+    "Old document-bound labels (ページ/H2) must not appear on mind map cards",
   );
-  await maybeShot(page, "outline-ai-draft-progress.png");
-  await progressPanel.getByRole("button", { name: "中断" }).click();
-  await suggestDialog.locator(".outline-dialog-error-box").waitFor({ state: "visible" });
-  assert.equal(cancelCalled, true, "Cancel button should invoke agent-cancel RPC");
-  assert.match(await suggestDialog.locator(".outline-dialog-error-box").textContent(), /中断しました/);
-  await suggestDialog.getByRole("button", { name: "キャンセル" }).click();
-  await suggestDialog.waitFor({ state: "hidden" });
 
-  holdSuggest = false;
-  async function generateDraftPreview() {
-    await openToolsItem("#outline-ai-suggest-btn");
-    await suggestDialog.locator("#outline-ai-suggest-prompt").fill("運用担当者向けマニュアル");
-    await suggestDialog.locator("#outline-ai-suggest-submit").click();
-    const preview = suggestDialog.getByRole("region", { name: "AIの構成案" });
-    await preview.waitFor({ state: "visible" });
-    assert.match(await preview.textContent(), /基本操作（basic\.md）.*初期設定.*準備する項目を説明/);
-    await assert.rejects(readFile(path.join(root, ".munin/outline.json"), "utf8"), { code: "ENOENT" });
-  }
-  await generateDraftPreview();
-  await maybeShot(page, "outline-ai-draft-preview.png");
-  await suggestDialog.getByRole("button", { name: "キャンセル" }).click();
-  await suggestDialog.waitFor({ state: "hidden" });
-  await page.locator(".outline-onboarding-card").waitFor({ state: "visible" });
-  await generateDraftPreview();
-  await suggestDialog.getByRole("button", { name: "構成案を反映" }).click();
-  await suggestDialog.waitFor({ state: "hidden" });
-  await page.waitForFunction(() => document.querySelector("#outline-save-state")?.textContent === "自動保存済み");
-  const appliedDraft = JSON.parse(await readFile(path.join(root, ".munin/outline.json"), "utf8"));
-  assert.equal(appliedDraft.title, "運用ガイド");
-  assert.equal(appliedDraft.nodes[0].children[0].title, "初期設定");
-  await page.unroute("**/__manual/rpc", mockSuggestion);
+  // 3. Select first node, verify inspector has no page-file binding input, verify new kind options
+  const firstCard = mapCards.first();
+  const firstNodeId = await firstCard.getAttribute("data-node-id");
+  await firstCard.click();
+  await page.locator("#outline-map-inspector-title").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#outline-map-inspector-page").count(), 0, "Page path input must be removed");
+  const kindLabels = await page.locator("#outline-map-inspector-kind option").allTextContents();
+  assert.deepEqual(kindLabels, ["テーマ", "トピック", "サブトピック", "メモ"]);
 
-  // 3. Import existing manuscripts (including subfolder & Japanese+space path) into Outline
-  await openToolsItem("#outline-import-existing-btn");
-  await page.waitForFunction(() =>
-    [...document.querySelectorAll("#outline-tree-container input.outline-node-title-input")]
-      .some((input) => input.value === "はじめに"),
-  );
-  const importedTitles = await page
-    .locator("#outline-tree-container input.outline-node-title-input")
-    .evaluateAll((els) => els.map((el) => el.value));
-  assert.ok(importedTitles.includes("はじめに"), `Expected はじめに in ${importedTitles}`);
-  assert.ok(importedTitles.includes("詳細設定"), `Expected 詳細設定 in ${importedTitles}`);
+  // 4. Inline double-click editing on card
+  const originalTitle = await page.locator("#outline-map-inspector-title").inputValue();
+  await firstCard.dblclick();
+  const inlineInput = firstCard.locator("input.outline-map-inline-input");
+  await inlineInput.waitFor({ state: "visible" });
+  await inlineInput.fill(`${originalTitle}（整理中）`);
+  await inlineInput.press("Enter");
+  assert.equal(await firstCard.locator(".outline-map-card-title").textContent(), `${originalTitle}（整理中）`);
 
-  // 4. Outliner keyboard interactions: Enter (new item), Tab (indent), Shift+Tab (outdent), Undo/Redo, Note
-  const overviewInput = page
-    .locator("#outline-tree-container input.outline-node-title-input")
-    .nth(1); // "概要"
-  const headingCheck = page.locator(".outline-heading-check").first();
-  await headingCheck.waitFor({ state: "hidden" });
-  await overviewInput.fill("概要（更新案）");
-  await headingCheck.locator("summary").click();
-  assert.deepEqual(await headingCheck.locator("li").allTextContents(), [
-    "原稿にない見出し：概要（更新案）",
-    "原稿にだけある見出し：概要",
-  ]);
-  await maybeShot(page, "outline-heading-check.png");
-  await headingCheck.locator("summary").click();
-  await overviewInput.fill("概要");
-  await headingCheck.waitFor({ state: "hidden" });
-  await overviewInput.focus();
-  await page.keyboard.press("End");
-  await page.keyboard.press("Enter");
-  await page.keyboard.type("システム要件");
-  await page.keyboard.press("Tab"); // Indent under "概要"
-  await page.waitForTimeout(100);
+  // 5. Color coding, tags, font/card sizes, and subtree color inheritance
+  await page.locator('#outline-map-inspector .outline-map-swatch[aria-label="枠・線の色: レッド"]').click();
+  await page.locator('#outline-map-inspector .outline-map-swatch[aria-label="背景の色: レッド系"]').click();
+  await page.locator('#outline-map-inspector .outline-map-swatch[aria-label="文字の色: アンバー"]').click();
+  await page.locator('#outline-map-font-size button[data-size="lg"]').click();
+  await page.locator('#outline-map-card-size button[data-size="lg"]').click();
+  await page.locator('#outline-map-inspector .outline-map-tag-toggle[data-tag-id="important"]').click();
+  await page.locator('#outline-map-inspector .outline-map-tag-toggle[data-tag-id="screenshot"]').click();
+  await page.locator("#outline-map-apply-subtree-btn").click();
 
-  // Verify Undo & Redo work cleanly
-  await page.locator("#outline-undo-btn").click();
-  await page.locator("#outline-redo-btn").click();
+  const styledCard = page.locator(`#outline-map-view .outline-map-card[data-node-id="${firstNodeId}"]`);
+  assert.equal(await styledCard.locator(".outline-map-card-tag").count(), 2);
+  assert.equal(await styledCard.evaluate((el) => el.classList.contains("is-card-lg")), true);
 
-  // Save explicitly with nav sync and verify .munin/outline.json + manual_setting.json on disk
-  await page.locator("#outline-save-btn").click();
-  await page.waitForFunction(() =>
-    document.querySelector("#outline-save-state")?.textContent?.includes("保存済み"),
-  );
-  const savedOutlineJson = JSON.parse(await readFile(path.join(root, ".munin/outline.json"), "utf8"));
-  assert.equal(savedOutlineJson.nodes.length, 2);
-  const savedSettingsJson = JSON.parse(await readFile(path.join(root, "manual_setting.json"), "utf8"));
-  assert.equal(savedSettingsJson.mkdocs.nav.length, 2);
-  assert.equal(savedSettingsJson.mkdocs.nav[1].page, "sub/docs/ガイド 応用/詳細設定.md");
+  // Override child card with teal
+  const secondCard = page.locator("#outline-map-view .outline-map-card[data-node-id]").nth(1);
+  await secondCard.click();
+  await page.locator('#outline-map-inspector .outline-map-swatch[aria-label="枠・線の色: ティール"]').click();
+  await page.locator('#outline-map-inspector .outline-map-swatch[aria-label="背景の色: ティール系"]').click();
+  await styledCard.click();
+  await page.locator("#outline-map-fit-btn").click();
+  await maybeShot(page, "mindmap-01-right-dark.png");
 
-  await maybeShot(page, "outline-02-tree-editor.png");
-
-  // 5. Skeleton output (no AI required) -> Batch Generation Review Dialog & Diff option
-  await openToolsItem("#outline-generate-skeleton-btn");
-  const reviewDialog = page.locator("#outline-generation-review-dialog");
-  await reviewDialog.waitFor({ state: "visible" });
-  assert.equal(await reviewDialog.locator(".outline-review-page-item").count(), 2);
-  assert.match(await reviewDialog.locator(".outline-review-markdown-preview").inputValue(), /### システム要件/);
-  await maybeShot(page, "outline-04-generation-review-dialog.png");
-  await reviewDialog.getByRole("button", { name: "破棄して閉じる" }).click();
-  await page.waitForFunction(() => !document.querySelector("#outline-generation-review-dialog"));
-
-  // 6. AI Expand & AI Section Generation -> Diff Review -> Adopt into real file
-  await page.route("**/__manual/rpc", async (route) => {
-    const req = route.request().postDataJSON();
-    if (req.action === "outline-ai-review") {
-      await route.fulfill({
-        json: {
-          output: JSON.stringify({
-            summary: "基本構成は明確ですが、トラブル対処の追加を推奨します。",
-            strengths: ["導入から詳細設定まで順序が自然"],
-            gaps: ["エラー発生時の復旧手順が不足"],
-            duplicates: [],
-            flow_suggestions: ["概要の次に前提条件を配置"],
-          }),
-        },
-      });
-      return;
-    }
-    if (req.action === "outline-ai-suggest" && req.options?.mode === "expand") {
-      await route.fulfill({
-        json: {
-          output: JSON.stringify({
-            mode: "expand",
-            target_id: req.options.target_id,
-            children: [
-              {
-                id: "ai-exp-1",
-                title: "推奨スペックの確認",
-                note: "メモリ8GB以上・空き容量2GB以上",
-                kind: "point",
-                children: [],
-              },
-            ],
-          }),
-        },
-      });
-      return;
-    }
-    if (req.action === "outline-generate-manuscript" && req.options?.scope === "section") {
-      const existing = await readFile(path.join(root, "sub/docs/index.md"), "utf8");
-      const generated = existing.replace(
-        "## 概要\n\n現行の概要説明です。",
-        "## 概要\n\nアウトラインからAIが自動生成した新しい概要セクションです。\n\n### システム要件\n\n- **推奨スペックの確認**: メモリ8GB以上・空き容量2GB以上を用意してください。",
-      );
-      await route.fulfill({
-        json: {
-          output: JSON.stringify({
-            scope: "section",
-            use_ai: true,
-            items: [
-              {
-                node_id: req.options.target_id,
-                page: "index.md",
-                title: "はじめに — 概要",
-                exists: true,
-                existing_content: existing,
-                section_markdown: "## 概要\n\n...",
-                generated_content: generated,
-              },
-            ],
-          }),
-        },
-      });
-      return;
-    }
-    if (req.action === "outline-generate-manuscript" && req.options?.scope === "all") {
-      const readOriginal = async (file) => {
-        const response = await context.request.post(`${base}/__manual/rpc`, {
-          data: { root, action: "editor-read", options: { page: file } },
-        });
-        assert.ok(response.ok());
-        return JSON.parse((await response.json()).output);
-      };
-      const [indexOriginal, advancedOriginal] = await Promise.all([
-        readOriginal("index.md"),
-        readOriginal("ガイド 応用/詳細設定.md"),
-      ]);
-      await route.fulfill({
-        json: {
-          output: JSON.stringify({
-            scope: "all",
-            use_ai: true,
-            items: [
-              {
-                node_id: "n1",
-                page: "index.md",
-                title: "はじめに",
-                exists: true,
-                existing_content: indexOriginal.content,
-                existing_revision: indexOriginal.revision,
-                generated_content: indexOriginal.content,
-              },
-              {
-                node_id: "n2",
-                page: "ガイド 応用/詳細設定.md",
-                title: "詳細設定",
-                exists: true,
-                existing_content: advancedOriginal.content,
-                existing_revision: advancedOriginal.revision,
-                generated_content: advancedOriginal.content,
-              },
-              {
-                node_id: "n3",
-                page: "faq.md",
-                title: "よくある質問",
-                exists: false,
-                existing_content: "",
-                generated_content:
-                  "# よくある質問\n\n## トラブル対処\n\nアウトラインからAIが一括自動生成した新規FAQページです。\n",
-              },
-            ],
-          }),
-        },
-      });
-      return;
-    }
-    await route.continue();
-  });
-
-  // Click "⋯" -> "AI展開（子項目を提案）…" on "概要" -> Preview & selective add dialog
-  const moreButtons = page.locator("#outline-tree-container .outline-node-row button.outline-more-btn");
-  await moreButtons.nth(1).click();
-  await page.locator(".outline-popover-menu").getByRole("menuitem", { name: "AI展開（子項目を提案）…" }).click();
-  const expandDialog = page.locator("#outline-ai-expand-dialog");
-  await expandDialog.waitFor({ state: "visible" });
-  await expandDialog.locator("#outline-ai-expand-prompt").fill("推奨スペックを含めて");
-  await expandDialog.locator("#outline-ai-expand-submit").click();
-  await expandDialog.locator("#outline-ai-expand-apply").waitFor({ state: "visible" });
-  await maybeShot(page, "outline-07-ai-expand-preview.png");
-  await expandDialog.locator("#outline-ai-expand-apply").click();
-  await expandDialog.waitFor({ state: "hidden" });
-  await page.waitForFunction(() =>
-    [...document.querySelectorAll("#outline-tree-container input.outline-node-title-input")].some(
-      (el) => el.value === "推奨スペックの確認",
+  // 6. Pointer drag reorder in right layout + Undo
+  const dragSrc = page.locator("#outline-map-view .outline-map-card[data-node-id]").nth(2);
+  const dragTgt = page.locator("#outline-map-view .outline-map-card[data-node-id]").nth(1);
+  const srcId = await dragSrc.getAttribute("data-node-id");
+  const tgtId = await dragTgt.getAttribute("data-node-id");
+  const srcBox = await dragSrc.boundingBox();
+  const tgtBox = await dragTgt.boundingBox();
+  await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + srcBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(tgtBox.x + tgtBox.width / 2, tgtBox.y + 4, { steps: 8 });
+  assert.equal(await page.locator(".outline-map-drag-ghost").count(), 1);
+  await page.mouse.up();
+  await page.waitForTimeout(80);
+  const afterOrder = await page.evaluate(() =>
+    [...document.querySelectorAll("#outline-map-view .outline-map-card[data-node-id]")].map((el) =>
+      el.getAttribute("data-node-id"),
     ),
   );
+  assert.ok(afterOrder.indexOf(srcId) < afterOrder.indexOf(tgtId), "Pointer drag should reorder nodes");
+  await page.locator("#outline-undo-btn").click();
 
-  // Test AI Outline Review dialog via Tools menu
-  await openToolsItem("#outline-ai-review-btn");
-  const aiReviewDialog = page.locator("#outline-ai-review-dialog");
-  await aiReviewDialog.waitFor({ state: "visible" });
-  assert.match(await aiReviewDialog.textContent(), /エラー発生時の復旧手順が不足/);
-  await maybeShot(page, "outline-08-ai-review-dialog.png");
-  await aiReviewDialog.getByRole("button", { name: "確認を完了" }).click();
-  await aiReviewDialog.waitFor({ state: "hidden" });
+  // 7. Delete via button & Delete key + Undo
+  const beforeDel = await page.locator("#outline-map-view .outline-map-card[data-node-id]").count();
+  await page.locator("#outline-map-view .outline-map-card[data-node-id]").last().click();
+  await page.locator("#outline-map-delete-btn").click();
+  assert.equal(await page.locator("#outline-map-view .outline-map-card[data-node-id]").count(), beforeDel - 1);
+  await page.locator("#outline-undo-btn").click();
+  await page.locator("#outline-map-view .outline-map-card[data-node-id]").last().click();
+  await page.keyboard.press("Delete");
+  assert.equal(await page.locator("#outline-map-view .outline-map-card[data-node-id]").count(), beforeDel - 1);
+  await page.locator("#outline-undo-btn").click();
 
-  // Test status update via row "⋯" menu & progress summary, search filter, Markdown I/O
-  await moreButtons.first().click();
-  await page.locator(".outline-popover-menu").getByRole("menuitem", { name: /状態：完了/ }).click();
-  assert.match(await page.locator("#outline-progress-summary").textContent(), /1\/2 完了/);
+  // 8. Root node customization (font/card size + color)
+  const rootCard = page.locator("#outline-map-view .outline-map-card.is-root");
+  await rootCard.click();
+  await page.locator('#outline-map-font-size button[data-size="lg"]').click();
+  await page.locator('#outline-map-card-size button[data-size="lg"]').click();
+  assert.equal(await rootCard.evaluate((el) => el.classList.contains("is-font-lg")), true);
 
-  await page.locator("#outline-search-input").fill("通知の設定");
-  assert.equal(await page.locator("#outline-tree-container input.outline-node-title-input").count(), 2);
-  await page.locator("#outline-search-input").fill("");
+  // 9. Layout modes: 右展開 / 左右展開 / フリー + free drag + scroll preservation
+  assert.equal(await page.locator("#outline-map-layout-switch button").count(), 3);
+  await page.locator("#outline-map-layout-balanced").click();
+  await page.locator("#outline-map-fit-btn").click();
+  assert.ok((await page.locator("#outline-map-view .outline-map-card.is-left-side").count()) >= 1);
+  await maybeShot(page, "mindmap-02-balanced.png");
 
-  await openToolsItem("#outline-md-io-btn");
-  const mdIoDialog = page.locator("#outline-md-io-dialog");
-  await mdIoDialog.waitFor({ state: "visible" });
-  assert.match(await mdIoDialog.locator("#outline-md-export-area").inputValue(), /はじめに/);
-  await maybeShot(page, "outline-09-markdown-io.png");
-  await mdIoDialog.getByRole("button", { name: "キャンセル" }).click();
-  await mdIoDialog.waitFor({ state: "hidden" });
-
-  // Click "⋯" -> "この節をAI生成" on "概要" heading -> verify Diff dialog opens & adopts cleanly!
-  await moreButtons.nth(1).click();
-  await page.locator(".outline-popover-menu").getByRole("menuitem", { name: "この節をAI生成" }).click();
-  const diffDialog = page.locator("#selection-diff-dialog");
-  await diffDialog.waitFor({ state: "visible" });
-  assert.match(await diffDialog.textContent(), /アウトラインからAIが自動生成した新しい概要セクションです/);
-  await maybeShot(page, "outline-05-section-diff-review.png");
-
-  await diffDialog.locator('[data-diff-action="adopt"]').click();
-  await page.waitForFunction(() => !document.querySelector("#selection-diff-dialog"));
-  await idle();
-
-  // Verify updated content persisted to disk in sub/docs/index.md and opened in editor!
-  const updatedIndexMd = await readFile(path.join(root, "sub/docs/index.md"), "utf8");
-  assert.match(updatedIndexMd, /アウトラインからAIが自動生成した新しい概要セクションです/);
-  assert.match(updatedIndexMd, /準備手順の既存本文です/); // Unrelated section preserved!
-
-  // 7. Add a new page node in Outline & run full AI batch generation -> save newly generated page
-  await page.locator("#outline-editor-open").click();
-  await page.locator("#outline-add-page-btn").click();
-  await page.keyboard.type("よくある質問");
-  const lastPathInput = page.locator("#outline-tree-container input.outline-page-path-input").last();
-  await lastPathInput.fill("faq.md");
-  await lastPathInput.dispatchEvent("change");
-  await page.getByText("未作成", { exact: true }).waitFor({ state: "visible" });
-
-  await page.locator("#outline-generate-all-btn").click();
-  const genOptsDialog = page.locator("#outline-generate-options-dialog");
-  await genOptsDialog.waitFor({ state: "visible" });
-  await genOptsDialog.locator("#outline-generate-instruction").fill("簡潔で分かりやすい手順にする");
-  await genOptsDialog.locator("#outline-generate-confirm-btn").click();
-
-  const batchReview = page.locator("#outline-generation-review-dialog");
-  await batchReview.waitFor({ state: "visible" });
-  assert.equal(await batchReview.locator(".outline-review-page-item").count(), 3);
-  await batchReview.locator("#outline-review-apply-btn").click();
-  await page.waitForFunction(() => !document.querySelector("#outline-generation-review-dialog"));
-  await idle();
-
-  const createdFaq = await readFile(path.join(root, "sub/docs/faq.md"), "utf8");
-  assert.match(createdFaq, /アウトラインからAIが一括自動生成した新規FAQページです/);
-
-  // 8. Switch back to Outline Editor & verify dark theme visual integrity + no horizontal clipping
-  await page.locator("#outline-editor-open").click();
-  await page.locator("#application-settings").click();
-  await page.locator("#settings-tab-appearance").click();
-  await page.locator("#ui-theme").selectOption("midnight");
-  await page.locator('[data-close-dialog="panel-settings"]').click();
-  await page.locator("#panel-outline-editor .outline-tree-container").waitFor({ state: "visible" });
-  await maybeShot(page, "outline-06-dark-theme.png");
-
-  const layoutCheck = await page.evaluate(() => {
-    const panel = document.getElementById("panel-outline-editor");
-    const pr = panel.getBoundingClientRect();
-    const titleInputs = [...panel.querySelectorAll("input.outline-node-title-input")];
-    return {
-      panelWidth: Math.round(pr.width),
-      horizontalOverflow: panel.scrollWidth > panel.clientWidth + 2,
-      minInputWidth: Math.min(...titleInputs.map((i) => Math.round(i.getBoundingClientRect().width))),
-    };
+  // Scroll preservation on color change
+  await page.locator("#outline-map-view .outline-map-toolbar button", { hasText: "100%" }).click();
+  await page.evaluate(() => {
+    const vp = document.getElementById("outline-map-viewport");
+    if (vp) {
+      vp.scrollLeft = 160;
+      vp.scrollTop = 50;
+    }
   });
-  assert.equal(layoutCheck.horizontalOverflow, false, "Outline panel must not overflow horizontally");
+  const scrollBefore = await page.evaluate(() => {
+    const vp = document.getElementById("outline-map-viewport");
+    return { left: Math.round(vp.scrollLeft), top: Math.round(vp.scrollTop) };
+  });
+  await page.locator('#outline-map-inspector .outline-map-swatch[aria-label="枠・線の色: ブルー"]').click();
+  const scrollAfter = await page.evaluate(() => {
+    const vp = document.getElementById("outline-map-viewport");
+    return { left: Math.round(vp.scrollLeft), top: Math.round(vp.scrollTop) };
+  });
+  assert.equal(scrollAfter.left, scrollBefore.left);
+  assert.equal(scrollAfter.top, scrollBefore.top);
+
+  // Free layout dragging
+  await page.locator("#outline-map-layout-free").click();
+  await page.locator("#outline-map-fit-btn").click();
+  const freeNode = page.locator("#outline-map-view .outline-map-card[data-node-id]").first();
+  const posBefore = await freeNode.evaluate((el) => ({
+    left: Math.round(parseFloat(el.style.left)),
+    top: Math.round(parseFloat(el.style.top)),
+  }));
+  const fBox = await freeNode.boundingBox();
+  await page.mouse.move(fBox.x + fBox.width / 2, fBox.y + fBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(fBox.x + fBox.width / 2 + 80, fBox.y + fBox.height / 2 + 60, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(80);
+  const posAfter = await freeNode.evaluate((el) => ({
+    left: Math.round(parseFloat(el.style.left)),
+    top: Math.round(parseFloat(el.style.top)),
+  }));
+  assert.ok(posAfter.left > posBefore.left + 30 && posAfter.top > posBefore.top + 25);
+  await maybeShot(page, "mindmap-03-free.png");
+
+  // 9b. Marquee range selection on empty canvas -> batch free move of all selected nodes
+  const vpBox = await page.locator("#outline-map-viewport").boundingBox();
+  assert.ok(vpBox, "Viewport must have bounding box");
+  await page.mouse.move(vpBox.x + 12, vpBox.y + 12);
+  await page.mouse.down({ button: "left" });
+  await page.mouse.move(vpBox.x + vpBox.width - 20, vpBox.y + vpBox.height - 20, { steps: 8 });
+  assert.equal(await page.locator("#outline-map-marquee").count(), 1, "Marquee box must appear on left drag");
+  await page.mouse.up({ button: "left" });
+  assert.match(
+    await page.locator("#outline-map-multi-badge").textContent(),
+    /[2-9]\d*件を選択中/,
+    "Marquee selection should select multiple nodes",
+  );
+  // Drag first selected node and verify BOTH node 0 and node 1 move together
+  const batchBefore = await page.evaluate(() =>
+    [...document.querySelectorAll("#outline-map-view .outline-map-card[data-node-id]")]
+      .slice(0, 2)
+      .map((el) => ({ left: Math.round(parseFloat(el.style.left)), top: Math.round(parseFloat(el.style.top)) })),
+  );
+  const bBox = await page.locator("#outline-map-view .outline-map-card[data-node-id]").first().boundingBox();
+  await page.mouse.move(bBox.x + bBox.width / 2, bBox.y + bBox.height / 2);
+  await page.mouse.down({ button: "left" });
+  await page.mouse.move(bBox.x + bBox.width / 2 + 60, bBox.y + bBox.height / 2 + 45, { steps: 6 });
+  await page.mouse.up({ button: "left" });
+  await page.waitForTimeout(80);
+  const batchAfter = await page.evaluate(() =>
+    [...document.querySelectorAll("#outline-map-view .outline-map-card[data-node-id]")]
+      .slice(0, 2)
+      .map((el) => ({ left: Math.round(parseFloat(el.style.left)), top: Math.round(parseFloat(el.style.top)) })),
+  );
   assert.ok(
-    layoutCheck.minInputWidth >= 150,
-    `Outline title inputs must have comfortable width (>=150px), got ${layoutCheck.minInputWidth}px`,
+    batchAfter[0].left > batchBefore[0].left + 20 && batchAfter[1].left > batchBefore[1].left + 20,
+    `Both selected nodes must move together, before=${JSON.stringify(batchBefore)}, after=${JSON.stringify(batchAfter)}`,
   );
 
-  // Also test View Menu checkbox toggle closes and reopens the Outline panel
+  // 9c. Middle-click drag -> Hand mode pan
+  await page.locator("#outline-map-view .outline-map-toolbar button", { hasText: "100%" }).click();
+  await page.evaluate(() => {
+    const vp = document.getElementById("outline-map-viewport");
+    if (vp) {
+      vp.scrollLeft = 180;
+      vp.scrollTop = 80;
+    }
+  });
+  const panBefore = await page.evaluate(() => {
+    const vp = document.getElementById("outline-map-viewport");
+    return { left: Math.round(vp.scrollLeft), top: Math.round(vp.scrollTop) };
+  });
+  await page.mouse.move(vpBox.x + vpBox.width / 2, vpBox.y + vpBox.height / 2);
+  await page.mouse.down({ button: "middle" });
+  await page.mouse.move(vpBox.x + vpBox.width / 2 - 90, vpBox.y + vpBox.height / 2 - 40, { steps: 6 });
+  await page.mouse.up({ button: "middle" });
+  const panAfter = await page.evaluate(() => {
+    const vp = document.getElementById("outline-map-viewport");
+    return { left: Math.round(vp.scrollLeft), top: Math.round(vp.scrollTop) };
+  });
+  assert.ok(
+    panAfter.left > panBefore.left + 40,
+    `Middle-click drag must pan viewport, before=${JSON.stringify(panBefore)}, after=${JSON.stringify(panAfter)}`,
+  );
+
+  // 10. Kind-wide batch style: "同種別へ" button & "種別スタイル" dialog with preset
+  await page.locator("#outline-map-layout-right").click();
+  const topicCards = page.locator("#outline-map-view .outline-map-card.is-kind-page");
+  assert.ok((await topicCards.count()) >= 2, "Need >=2 topic cards to verify kind-wide apply");
+  await topicCards.first().click();
+  await page.locator("#outline-map-apply-kind-btn").click();
+  const secondTopicHasCardLg = await topicCards.nth(1).evaluate((el) => el.classList.contains("is-card-lg"));
+  assert.equal(secondTopicHasCardLg, true, "Apply-to-same-kind must apply style to all nodes of that kind");
+
+  // Open Kind Styles dialog, take screenshot, apply "カラー階層" preset to all kinds
+  await page.locator("#outline-map-kind-styles-btn").click();
+  const kindDialog = page.locator("#outline-map-kind-styles-dialog");
+  await kindDialog.waitFor({ state: "visible" });
+  await maybeShot(page, "mindmap-04-kind-styles-dialog.png");
+  await kindDialog.locator('button[data-preset-id="vivid"]').click();
+  await page.locator("#outline-map-kind-styles-apply").click();
+  assert.equal(await page.locator("#outline-map-kind-styles-dialog").count(), 0);
+  assert.match(await page.locator("#status").textContent(), /全種別/);
+
+  // 11. Multi-select & SVG export
+  const c0 = page.locator("#outline-map-view .outline-map-card[data-node-id]").nth(0);
+  const c1 = page.locator("#outline-map-view .outline-map-card[data-node-id]").nth(1);
+  await c0.click();
+  await c1.click({ modifiers: ["Control"] });
+  assert.match(await page.locator("#outline-map-multi-badge").textContent(), /2件を選択中/);
+  await page.locator("#outline-map-export-svg").click();
+  assert.match(await page.locator("#status").textContent(), /SVG/);
+
+  // 11. View menu toggle uses "マインドマップ"
   await page.locator("#view-menu-button").click();
   const viewMenuCheckbox = page
     .locator("#view-menu-dropdown label")
-    .filter({ hasText: /^アウトライン$/ })
+    .filter({ hasText: /^マインドマップ$/ })
     .locator("input");
   assert.equal(await viewMenuCheckbox.isChecked(), true);
   await viewMenuCheckbox.uncheck();
@@ -539,21 +349,13 @@ try {
   await page.locator("#view-menu-button").click();
 
   assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);
-  console.log("Outline editor E2E & visual layout checks passed!");
+  console.log("Mind Map editor E2E & visual layout checks passed!");
 } catch (err) {
   if (browser) {
     try {
       const pages = browser.contexts().flatMap((c) => c.pages());
       if (pages[0]) {
-        const diag = await pages[0].evaluate(() => ({
-          status: document.querySelector("#status")?.textContent,
-          saveState: document.querySelector("#outline-save-state")?.textContent,
-          recovery: document.querySelector("#outline-recovery-bar")?.textContent,
-          openDialogs: [...document.querySelectorAll("dialog[open]")].map((d) => d.id),
-          activeTab: [...document.querySelectorAll(".flexlayout__tab_button--selected")].map((t) => t.textContent),
-        }));
-        console.error("Diagnostics at failure:", JSON.stringify(diag, null, 2));
-        await maybeShot(pages[0], "outline-debug-fail.png");
+        await maybeShot(pages[0], "mindmap-debug-fail.png");
       }
     } catch {}
   }

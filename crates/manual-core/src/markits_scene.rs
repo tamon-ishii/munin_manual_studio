@@ -64,7 +64,7 @@ pub(crate) fn scale_markits_scene(
                     }
                 }
             }
-            for key in ["start", "control", "end"] {
+            for key in ["start", "control", "end", "at"] {
                 if let Some(values) = fields.get_mut(key).and_then(Value::as_array_mut) {
                     if values.len() == 2 {
                         for (index, factor) in [sx, sy].into_iter().enumerate() {
@@ -80,6 +80,8 @@ pub(crate) fn scale_markits_scene(
                 ("rx", sx),
                 ("ry", sy),
                 ("max_width", sx),
+                ("radius", sx.min(sy)),
+                ("size", sx.min(sy)),
             ] {
                 if let Some(value) = fields.get(key).and_then(Value::as_f64) {
                     fields.insert(key.into(), json!(value * factor));
@@ -165,5 +167,51 @@ mod tests {
             assert!(scale_markits_scene(&mut scene, 200, 100).is_err());
             assert_eq!(scene, before);
         }
+    }
+
+    #[test]
+    fn v090_marks_scale_and_render_tracked() {
+        let mut scene = json!({
+            "canvas": {"width": 200, "height": 100},
+            "theme": "manual",
+            "annotations": [
+                {"type": "text", "at": [40, 20], "text": "Title", "skin": "heading", "align": "left"},
+                {"type": "step-callout", "target": [10, 10, 40, 20], "step": 1, "text": "Click"},
+                {"type": "magnifier", "target": [60, 20, 30, 30], "at": [120, 50], "radius": 24, "zoom": 2.0},
+                {"type": "keycap", "at": [30, 80], "keys": ["Ctrl", "S"], "skin": "classic"},
+                {"type": "action-icon", "at": [80, 70], "end": [140, 70], "action": "drag", "size": 28},
+                {"type": "status", "at": [170, 30], "kind": "ok", "skin": "badge", "size": 20},
+                {"type": "dimension", "start": [20, 90], "end": [180, 90], "skin": "classic"}
+            ]
+        });
+        scale_markits_scene(&mut scene, 400, 300).unwrap();
+        assert_eq!(scene["theme"], "manual");
+        assert_eq!(scene["annotations"][0]["at"], json!([80.0, 60.0]));
+        assert_eq!(scene["annotations"][2]["at"], json!([240.0, 150.0]));
+        assert_eq!(scene["annotations"][2]["radius"], json!(48.0));
+        assert_eq!(scene["annotations"][3]["at"], json!([60.0, 240.0]));
+        assert_eq!(scene["annotations"][4]["at"], json!([160.0, 210.0]));
+        assert_eq!(scene["annotations"][4]["end"], json!([280.0, 210.0]));
+        assert_eq!(scene["annotations"][4]["size"], json!(56.0));
+        assert_eq!(scene["annotations"][5]["at"], json!([340.0, 90.0]));
+        assert_eq!(scene["annotations"][5]["size"], json!(40.0));
+        assert_eq!(scene["annotations"][6]["start"], json!([40.0, 270.0]));
+        assert_eq!(scene["annotations"][6]["end"], json!([360.0, 270.0]));
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(400, 300)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let original = png.into_inner();
+        let rendered = render_tracked(&scene, &original).unwrap();
+        assert_ne!(
+            image::load_from_memory(&rendered).unwrap().to_rgba8(),
+            image::load_from_memory(&original).unwrap().to_rgba8()
+        );
+        let keys = markits::image_metadata::find_markits_metadata_keys(&rendered).unwrap();
+        assert!(keys.iter().any(|k| k == "markits:annotations"));
+        assert!(keys.iter().any(|k| k == "markits:source_image"));
+        let stripped = markits::image_metadata::strip_markits_metadata(&rendered).unwrap();
+        assert!(markits::image_metadata::find_markits_metadata_keys(&stripped).unwrap().is_empty());
     }
 }

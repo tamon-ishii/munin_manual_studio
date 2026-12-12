@@ -1,5 +1,16 @@
 export type OutlineNodeKind = "section" | "page" | "heading" | "point";
 export type OutlineNodeStatus = "" | "todo" | "draft" | "review" | "done";
+export type OutlineNodeSize = "sm" | "md" | "lg";
+
+export interface OutlineNodeStyle {
+  border_color?: string;
+  bg_color?: string;
+  text_color?: string;
+  font_size?: OutlineNodeSize;
+  card_size?: OutlineNodeSize;
+  x?: number;
+  y?: number;
+}
 
 export interface OutlineNodeItem {
   id: string;
@@ -10,6 +21,8 @@ export interface OutlineNodeItem {
   collapsed?: boolean;
   status?: OutlineNodeStatus;
   assets?: string[];
+  tags?: string[];
+  style?: OutlineNodeStyle;
   children: OutlineNodeItem[];
 }
 
@@ -17,6 +30,7 @@ export interface OutlineDocumentData {
   version: number;
   title: string;
   updated_at: string;
+  root_style?: OutlineNodeStyle;
   nodes: OutlineNodeItem[];
 }
 
@@ -45,6 +59,13 @@ export interface OutlineReviewResult {
 
 export type OutlineFilterMode = "all" | "missing" | "drift" | "todo" | "draft" | "review" | "done";
 
+export const OUTLINE_KIND_LABELS: Record<OutlineNodeKind, string> = {
+  section: "テーマ",
+  page: "トピック",
+  heading: "サブトピック",
+  point: "メモ",
+};
+
 export const OUTLINE_STATUS_LABELS: Record<OutlineNodeStatus, string> = {
   "": "状態なし",
   todo: "未着手",
@@ -52,6 +73,69 @@ export const OUTLINE_STATUS_LABELS: Record<OutlineNodeStatus, string> = {
   review: "レビュー中",
   done: "完了",
 };
+
+export function cleanOutlineNodeStyle(next?: OutlineNodeStyle | null): OutlineNodeStyle | undefined {
+  if (!next) return undefined;
+  const out: OutlineNodeStyle = {};
+  if (next.border_color) out.border_color = next.border_color;
+  if (next.bg_color) out.bg_color = next.bg_color;
+  if (next.text_color) out.text_color = next.text_color;
+  if (next.font_size && next.font_size !== "md") out.font_size = next.font_size;
+  if (next.card_size && next.card_size !== "md") out.card_size = next.card_size;
+  if (typeof next.x === "number" && Number.isFinite(next.x)) out.x = Math.round(next.x);
+  if (typeof next.y === "number" && Number.isFinite(next.y)) out.y = Math.round(next.y);
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function hasOutlineAppearanceStyle(style?: OutlineNodeStyle): boolean {
+  if (!style) return false;
+  return Boolean(
+    style.border_color ||
+      style.bg_color ||
+      style.text_color ||
+      (style.font_size && style.font_size !== "md") ||
+      (style.card_size && style.card_size !== "md"),
+  );
+}
+
+/** Replace appearance fields (colors & sizes) while preserving free-layout (x, y) coordinates. */
+export function mergeOutlineAppearanceKeepingPos(
+  existing: OutlineNodeStyle | undefined,
+  incoming: OutlineNodeStyle | undefined,
+): OutlineNodeStyle | undefined {
+  return cleanOutlineNodeStyle({
+    border_color: incoming?.border_color,
+    bg_color: incoming?.bg_color,
+    text_color: incoming?.text_color,
+    font_size: incoming?.font_size,
+    card_size: incoming?.card_size,
+    x: existing?.x,
+    y: existing?.y,
+  });
+}
+
+/** Patch selected fields onto an existing style, or reset appearance when patch is null. */
+export function patchOutlineNodeStyle(
+  existing: OutlineNodeStyle | undefined,
+  patch: Partial<OutlineNodeStyle> | null,
+): OutlineNodeStyle | undefined {
+  if (patch === null) {
+    return mergeOutlineAppearanceKeepingPos(existing, undefined);
+  }
+  return cleanOutlineNodeStyle({ ...(existing || {}), ...patch });
+}
+
+/** Strip free-layout coordinates while preserving colors and sizes. */
+export function clearOutlineFreePosition(style?: OutlineNodeStyle): OutlineNodeStyle | undefined {
+  if (!style) return undefined;
+  return cleanOutlineNodeStyle({
+    border_color: style.border_color,
+    bg_color: style.bg_color,
+    text_color: style.text_color,
+    font_size: style.font_size,
+    card_size: style.card_size,
+  });
+}
 
 let localIdSeq = 1;
 export function createNodeId(): string {
@@ -70,6 +154,8 @@ export function cloneNodes(nodes?: OutlineNodeItem[]): OutlineNodeItem[] {
     ...(n.collapsed ? { collapsed: true } : {}),
     ...(n.status ? { status: n.status } : {}),
     ...(Array.isArray(n.assets) && n.assets.length > 0 ? { assets: [...n.assets] } : {}),
+    ...(Array.isArray(n.tags) && n.tags.length > 0 ? { tags: [...n.tags] } : {}),
+    ...(n.style && Object.values(n.style).some(Boolean) ? { style: { ...n.style } } : {}),
     children: cloneNodes(n.children),
   }));
 }
@@ -79,6 +165,9 @@ export function cloneDoc(doc: OutlineDocumentData): OutlineDocumentData {
     version: 1,
     title: doc?.title || "",
     updated_at: doc?.updated_at || "",
+    ...(doc?.root_style && Object.values(doc.root_style).some(Boolean)
+      ? { root_style: { ...doc.root_style } }
+      : {}),
     nodes: cloneNodes(doc?.nodes),
   };
 }

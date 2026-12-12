@@ -1,25 +1,22 @@
-import { confirmAction, featureDialog } from "./imageDialogs";
+import { featureDialog } from "./imageDialogs";
+import { createOutlineMindMap } from "./outlineMindMap";
 import { reviewSelection } from "./selectionAi";
 import {
+  cleanOutlineNodeStyle,
+  clearOutlineFreePosition,
   cloneDoc,
   cloneNodes,
-  collectDuplicatePages,
-  collectOrphanPages,
   collectPageNodes,
   computeProgressSummary,
-  countPages,
   createNodeId,
-  duplicateSubtree,
   exportOutlineToMarkdown,
   locateNode,
+  mergeOutlineAppearanceKeepingPos,
   moveNodeRelative,
   nodeMatchesFilter,
-  OUTLINE_STATUS_LABELS,
+  OUTLINE_KIND_LABELS,
   parseMarkdownToOutlineNodes,
-  plannedHeadings,
-  sanitizeSubtreeInsidePage,
-  suggestPagePath,
-  unmatchedHeadings,
+  patchOutlineNodeStyle,
   type OutlineDocumentData,
   type OutlineFilterMode,
   type OutlineNodeItem,
@@ -88,8 +85,6 @@ export function setupOutlineEditor(
   let doc: OutlineDocumentData = { version: 1, title: "", updated_at: "", nodes: [] };
   let pageStates: Record<string, PageStateInfo> = {};
   let existingPageCount = 0;
-  let expandedNotes = new Set<string>();
-  let selectedPageIds = new Set<string>();
   let searchQuery = "";
   let filterMode: OutlineFilterMode = "all";
   let undoStack: OutlineDocumentData[] = [];
@@ -98,7 +93,6 @@ export function setupOutlineEditor(
   let busy = false;
   let cancelGenerationRequested = false;
   let loadVersion = 0;
-  let draggedNodeId: string | null = null;
   let activePopover: HTMLElement | null = null;
 
   host.replaceChildren();
@@ -263,29 +257,29 @@ export function setupOutlineEditor(
   const addPageBtn = document.createElement("button");
   addPageBtn.id = "outline-add-page-btn";
   addPageBtn.type = "button";
-  addPageBtn.textContent = "＋ ページ";
-  addPageBtn.title = "新しい原稿ページ項目を追加";
+  addPageBtn.textContent = "＋ トピック";
+  addPageBtn.title = "新しいトピックノードを追加";
 
   const toolsMenuBtn = document.createElement("button");
   toolsMenuBtn.id = "outline-tools-menu-btn";
   toolsMenuBtn.type = "button";
   toolsMenuBtn.textContent = "ツール ▾";
-  toolsMenuBtn.title = "章追加・AIたたき台・構成レビュー・テンプレート・原稿取込・Markdown入出力";
+  toolsMenuBtn.title = "テーマ追加・AIたたき台・構成レビュー・テンプレート・原稿取込・Markdown入出力";
 
   const saveNowBtn = document.createElement("button");
   saveNowBtn.id = "outline-save-btn";
   saveNowBtn.type = "button";
   saveNowBtn.textContent = "保存";
-  saveNowBtn.title = "アウトラインを保存（設定に応じて公開目次も同期）";
+  saveNowBtn.title = "マインドマップを保存";
 
   const aiGenerateAllBtn = document.createElement("button");
   aiGenerateAllBtn.id = "outline-generate-all-btn";
   aiGenerateAllBtn.type = "button";
   aiGenerateAllBtn.className = "primary";
-  aiGenerateAllBtn.textContent = "AIで生成…";
-  aiGenerateAllBtn.title = "アウトラインを元にAIが各ページのMarkdown原稿を自動生成します";
+  aiGenerateAllBtn.textContent = "AIでページ作成…";
+  aiGenerateAllBtn.title = "マインドマップの思考整理を元にAIがページ構成・Markdown原稿を作成します";
 
-  let syncNavEnabled = true;
+  let syncNavEnabled = false;
 
   toolsMenuBtn.onclick = () => {
     openActionPopover(
@@ -294,7 +288,7 @@ export function setupOutlineEditor(
         [
           {
             id: "outline-add-section-btn",
-            label: "＋ 章グループを追加",
+            label: "＋ テーマを追加",
             disabled: busy,
             onSelect: () => addTopNode("section"),
           },
@@ -325,12 +319,6 @@ export function setupOutlineEditor(
             onSelect: () => openTemplateDialog(),
           },
           {
-            id: "outline-generate-skeleton-btn",
-            label: "見出し骨格を出力（AI不要）",
-            disabled: busy || doc.nodes.length === 0,
-            onSelect: () => void runManuscriptGeneration("all", undefined, false),
-          },
-          {
             id: "outline-md-io-btn",
             label: "Markdown 入出力…",
             disabled: busy,
@@ -345,19 +333,6 @@ export function setupOutlineEditor(
           {
             label: "すべて展開",
             onSelect: () => setAllCollapsed(false),
-          },
-          {
-            id: "outline-sync-nav-toggle",
-            label: "保存時に公開目次(nav)と同期",
-            checked: syncNavEnabled,
-            onSelect: () => {
-              syncNavEnabled = !syncNavEnabled;
-              options.reportStatus(
-                syncNavEnabled
-                  ? "保存時に公開目次(nav)と同期します。"
-                  : "保存時の公開目次(nav)同期をオフにしました。",
-              );
-            },
           },
         ],
       ],
@@ -387,7 +362,7 @@ export function setupOutlineEditor(
   searchInput.type = "search";
   searchInput.className = "outline-search-input";
   searchInput.placeholder = "絞り込み検索…";
-  searchInput.setAttribute("aria-label", "アウトライン項目を検索");
+  searchInput.setAttribute("aria-label", "マインドマップのノードを検索");
   searchInput.oninput = () => {
     searchQuery = searchInput.value;
     renderTree();
@@ -396,11 +371,9 @@ export function setupOutlineEditor(
   const filterSelect = document.createElement("select");
   filterSelect.id = "outline-filter-select";
   filterSelect.className = "outline-filter-select";
-  filterSelect.setAttribute("aria-label", "アウトライン表示フィルター");
+  filterSelect.setAttribute("aria-label", "マインドマップ表示フィルター");
   const filterOptions: Array<[OutlineFilterMode, string]> = [
     ["all", "すべて"],
-    ["missing", "原稿未作成"],
-    ["drift", "見出しのずれ"],
     ["todo", "未着手"],
     ["draft", "下書き"],
     ["review", "レビュー中"],
@@ -421,21 +394,15 @@ export function setupOutlineEditor(
   helpBtn.className = "outline-compact-icon-btn";
   helpBtn.textContent = "?";
   helpBtn.title =
-    "操作ヒント: ドラッグ＆ドロップで移動 / Enter: 次項目追加 / Tab・Shift+Tab: 階層変更 / Alt+↑↓: 並び替え / ↑↓: 項目間移動";
-  helpBtn.setAttribute("aria-label", "アウトラインのキーボード操作ヒント");
+    "操作ヒント: ダブルクリックで直接編集 / Enter: 兄弟追加 / Tab: 子追加 / Delete: 削除 / Ctrl+クリック: 複数選択 / ドラッグ: 移動・フリー配置";
+  helpBtn.setAttribute("aria-label", "マインドマップの操作ヒント");
   helpBtn.onclick = () => {
     options.reportStatus(
-      "Enter: 次項目追加 / Tab・Shift+Tab: 階層変更 / Alt+↑↓: 並び替え / ドラッグ＆ドロップ: 章・ページ跨ぎ移動",
+      "ダブルクリック: 直接編集 / Enter: 兄弟追加 / Tab: 子追加 / Delete: 削除 / Ctrl+クリック: 複数選択 / ドラッグ: 移動",
     );
   };
 
   filterRow.append(searchInput, filterSelect, progressSummaryEl, helpBtn);
-
-  // Orphan pages banner (only visible when unmanaged files exist)
-  const orphanBanner = document.createElement("details");
-  orphanBanner.id = "outline-orphan-banner";
-  orphanBanner.className = "outline-orphan-banner";
-  orphanBanner.hidden = true;
 
   // Recovery / Feedback Banner inside panel
   const recoveryBar = document.createElement("div");
@@ -444,7 +411,7 @@ export function setupOutlineEditor(
   recoveryBar.hidden = true;
   recoveryBar.setAttribute("role", "alert");
 
-  topBar.append(titleRow, filterRow, orphanBanner, recoveryBar);
+  topBar.append(titleRow, filterRow, recoveryBar);
 
   // Tree Canvas
   const treeContainer = document.createElement("div");
@@ -548,11 +515,7 @@ export function setupOutlineEditor(
         page_states?: Record<string, PageStateInfo>;
       };
       if (parsed.page_states) pageStates = parsed.page_states;
-      saveStateBadge.textContent =
-        syncNav && parsed.synced_nav_count
-          ? `保存済み（目次 ${parsed.synced_nav_count}頁同期）`
-          : "自動保存済み";
-      renderOrphanBanner();
+      saveStateBadge.textContent = "自動保存済み";
       renderProgressSummary();
       return true;
     } catch (error) {
@@ -568,23 +531,17 @@ export function setupOutlineEditor(
   }
 
   function focusNodeInput(nodeId: string, cursorAtEnd = true): void {
-    const applyFocus = (): boolean => {
-      const input = treeContainer.querySelector<HTMLInputElement>(
-        `input.outline-node-title-input[data-node-id="${CSS.escape(nodeId)}"]`,
-      );
-      if (!input) return false;
+    outlineMap.selectNode(nodeId);
+    renderTree();
+    requestAnimationFrame(() => {
+      const input = treeContainer.querySelector<HTMLInputElement>("#outline-map-inspector-title");
+      if (!input) return;
       input.focus();
       if (cursorAtEnd) {
         const len = input.value.length;
         input.setSelectionRange(len, len);
       }
-      return true;
-    };
-    if (!applyFocus()) {
-      requestAnimationFrame(() => {
-        applyFocus();
-      });
-    }
+    });
   }
 
   function renderProgressSummary(): void {
@@ -594,7 +551,7 @@ export function setupOutlineEditor(
     const pct = Math.round((s.donePages / s.totalPages) * 100);
     const barWrap = document.createElement("div");
     barWrap.className = "outline-progress-bar";
-    barWrap.title = `完了率 ${pct}%（完了 ${s.donePages} / ${s.totalPages}頁）`;
+    barWrap.title = `整理進捗 ${pct}%（完了 ${s.donePages} / ${s.totalPages}件）`;
     const fill = document.createElement("div");
     fill.className = "outline-progress-fill";
     fill.style.width = `${pct}%`;
@@ -603,124 +560,372 @@ export function setupOutlineEditor(
     const text = document.createElement("span");
     text.className = "outline-progress-text";
     text.textContent = `${s.donePages}/${s.totalPages} 完了`;
-    text.title = `全${s.totalPages}頁（完了:${s.donePages} / レビュー:${s.reviewPages} / 下書き:${s.draftPages} / 未着手:${s.todoPages}）`;
     progressSummaryEl.append(barWrap, text);
   }
 
-  function renderOrphanBanner(): void {
-    const orphans = collectOrphanPages(doc.nodes, pageStates);
-    if (orphans.length === 0) {
-      orphanBanner.hidden = true;
-      orphanBanner.replaceChildren();
-      return;
-    }
-    orphanBanner.hidden = false;
-    orphanBanner.replaceChildren();
-    const summary = document.createElement("summary");
-    summary.textContent = `未登録の原稿が ${orphans.length} 件あります`;
-    const list = document.createElement("div");
-    list.className = "outline-orphan-list";
-    for (const item of orphans) {
-      const row = document.createElement("div");
-      row.className = "outline-orphan-row";
-      const label = document.createElement("span");
-      label.textContent = `${item.info.title || item.page} (${item.page})`;
-      const addBtn = document.createElement("button");
-      addBtn.type = "button";
-      addBtn.className = "outline-row-btn";
-      addBtn.textContent = "＋ 追加";
-      addBtn.onclick = () => void addOrphanPageToOutline(item.page, item.info.title);
-      row.append(label, addBtn);
-      list.append(row);
-    }
-    if (orphans.length > 1) {
-      const addAllBtn = document.createElement("button");
-      addAllBtn.type = "button";
-      addAllBtn.className = "outline-row-btn primary";
-      addAllBtn.textContent = `すべて追加（${orphans.length}件）`;
-      addAllBtn.onclick = () => {
-        void (async () => {
-          for (const item of orphans) {
-            await addOrphanPageToOutline(item.page, item.info.title);
-          }
-        })();
-      };
-      list.append(addAllBtn);
-    }
-    orphanBanner.append(summary, list);
-  }
-
-  async function addOrphanPageToOutline(pageRel: string, fallbackTitle: string): Promise<void> {
-    const root = options.getProjectRoot();
-    if (!root || busy) return;
-    try {
-      const raw = await options.rpc("outline-import-page", { page: pageRel }, root);
-      if (root !== options.getProjectRoot()) return;
-      const parsed = JSON.parse(raw) as {
-        page: string;
-        title: string;
-        children: OutlineNodeItem[];
-        page_states?: Record<string, PageStateInfo>;
-      };
-      pushUndoSnapshot();
-      doc.nodes.push({
-        id: createNodeId(),
-        title: parsed.title || fallbackTitle || pageRel,
-        note: "",
-        kind: "page",
-        page: parsed.page,
-        status: "draft",
-        children: cloneNodes(parsed.children),
-      });
-      if (parsed.page_states) pageStates = parsed.page_states;
-      scheduleAutoSave();
-      renderTree();
-      options.reportStatus(`${pageRel} をアウトラインに追加しました。`);
-    } catch (error) {
-      options.reportStatus(formatErr(error), true);
-    }
-  }
-
   function updateToolbarCounts(): void {
-    const pagesCount = countPages(doc.nodes);
-    const selectedCount = collectPageNodes(doc.nodes).filter((n) => selectedPageIds.has(n.id)).length;
     aiGenerateAllBtn.disabled = busy || doc.nodes.length === 0;
-    aiGenerateAllBtn.textContent =
-      selectedCount > 0
-        ? `AIで生成（選択${selectedCount}頁）…`
-        : pagesCount > 0
-          ? `AIで生成（${pagesCount}頁）…`
-          : "AIで生成…";
+    aiGenerateAllBtn.textContent = "AIでページ作成…";
     undoOutlineBtn.disabled = busy || undoStack.length === 0;
     redoOutlineBtn.disabled = busy || redoStack.length === 0;
     renderProgressSummary();
-    renderOrphanBanner();
   }
 
-  const headingChecks: Array<() => void> = [];
+  const outlineMap = createOutlineMindMap({
+    getDoc: () => doc,
+    getVisibleTopNodes: () => {
+      const hasActiveFilter = Boolean(searchQuery.trim()) || filterMode !== "all";
+      return hasActiveFilter
+        ? doc.nodes.filter((node) => nodeMatchesFilter(node, searchQuery, filterMode, pageStates))
+        : doc.nodes;
+    },
+    onTitleChange: (nodeId, title) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (!loc) return;
+      loc.parentList[loc.index].title = title;
+      const cardTitle = treeContainer.querySelector<HTMLElement>(
+        `.outline-map-card[data-node-id="${CSS.escape(nodeId)}"] .outline-map-card-title`,
+      );
+      if (cardTitle) cardTitle.textContent = title.trim() || "(無題)";
+      scheduleAutoSave();
+    },
+    onNoteChange: (nodeId, note) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (!loc) return;
+      const item = loc.parentList[loc.index];
+      item.note = note;
+      if (!item.page) {
+        const card = treeContainer.querySelector<HTMLElement>(
+          `.outline-map-card[data-node-id="${CSS.escape(nodeId)}"]`,
+        );
+        if (card) {
+          let sub = card.querySelector<HTMLElement>(".outline-map-card-sub");
+          if (note.trim()) {
+            if (!sub) {
+              sub = document.createElement("div");
+              sub.className = "outline-map-card-sub";
+              card.append(sub);
+            }
+            sub.textContent = note;
+          } else if (sub) {
+            sub.remove();
+          }
+        }
+      }
+      scheduleAutoSave();
+    },
+    onKindChange: (nodeId, kind) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (!loc) return;
+      pushUndoSnapshot();
+      const item = loc.parentList[loc.index];
+      item.kind = kind;
+      scheduleAutoSave();
+      renderTree();
+    },
+    onStatusChange: (nodeId, status) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (!loc) return;
+      pushUndoSnapshot();
+      const item = loc.parentList[loc.index];
+      if (status) item.status = status;
+      else delete item.status;
+      scheduleAutoSave();
+      renderTree();
+    },
+    onStyleChange: (nodeId, style) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (!loc) return;
+      pushUndoSnapshot();
+      const item = loc.parentList[loc.index];
+      const cleaned = cleanOutlineNodeStyle(style);
+      if (cleaned) item.style = cleaned;
+      else delete item.style;
+      scheduleAutoSave();
+      renderTree();
+    },
+    onRootTitleChange: (title) => {
+      doc.title = title;
+      titleInput.value = title;
+      scheduleAutoSave();
+    },
+    onRootStyleChange: (style) => {
+      pushUndoSnapshot();
+      const cleaned = cleanOutlineNodeStyle(style);
+      if (cleaned) doc.root_style = cleaned;
+      else delete doc.root_style;
+      scheduleAutoSave();
+      renderTree();
+    },
+    onBatchStyleChange: (nodeIds, patch) => {
+      if (nodeIds.length === 0) return;
+      pushUndoSnapshot();
+      for (const id of nodeIds) {
+        const loc = locateNode(doc.nodes, id);
+        if (!loc) continue;
+        const item = loc.parentList[loc.index];
+        const next = patchOutlineNodeStyle(item.style, patch);
+        if (next) item.style = next;
+        else delete item.style;
+      }
+      scheduleAutoSave();
+      renderTree();
+    },
+    onApplySubtreeColors: (nodeId) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (!loc) return;
+      const rootItem = loc.parentList[loc.index];
+      if (rootItem.children.length === 0) return;
+      pushUndoSnapshot();
+      const src = rootItem.style || {};
+      const applyRec = (children: OutlineNodeItem[]) => {
+        for (const child of children) {
+          const next = patchOutlineNodeStyle(child.style, {
+            border_color: src.border_color,
+            bg_color: src.bg_color,
+            text_color: src.text_color,
+          });
+          if (next) child.style = next;
+          else delete child.style;
+          applyRec(child.children);
+        }
+      };
+      applyRec(rootItem.children);
+      scheduleAutoSave();
+      renderTree();
+      options.reportStatus("配下の全ノードへ色を適用しました。");
+    },
+    onApplyKindStyle: (kind, style) => {
+      pushUndoSnapshot();
+      let count = 0;
+      const walk = (items: OutlineNodeItem[]) => {
+        for (const item of items) {
+          if (item.kind === kind) {
+            const merged = mergeOutlineAppearanceKeepingPos(item.style, style);
+            if (merged) item.style = merged;
+            else delete item.style;
+            count += 1;
+          }
+          walk(item.children);
+        }
+      };
+      walk(doc.nodes);
+      scheduleAutoSave();
+      renderTree();
+      options.reportStatus(
+        `すべての「${OUTLINE_KIND_LABELS[kind]}」（${count}件）へスタイルを一括適用しました。`,
+      );
+    },
+    onApplyAllKindStyles: (styles) => {
+      pushUndoSnapshot();
+      if ("root" in styles) {
+        const mergedRoot = mergeOutlineAppearanceKeepingPos(doc.root_style, styles.root);
+        if (mergedRoot) doc.root_style = mergedRoot;
+        else delete doc.root_style;
+      }
+      const walk = (items: OutlineNodeItem[]) => {
+        for (const item of items) {
+          if (item.kind in styles) {
+            const merged = mergeOutlineAppearanceKeepingPos(item.style, styles[item.kind]);
+            if (merged) item.style = merged;
+            else delete item.style;
+          }
+          walk(item.children);
+        }
+      };
+      walk(doc.nodes);
+      scheduleAutoSave();
+      renderTree();
+      options.reportStatus("全種別の共通スタイルを一括適用しました。");
+    },
+    onToggleTag: (nodeIds, tagId) => {
+      if (nodeIds.length === 0) return;
+      const firstLoc = locateNode(doc.nodes, nodeIds[0]);
+      if (!firstLoc) return;
+      const shouldRemove = (firstLoc.parentList[firstLoc.index].tags || []).includes(tagId);
+      pushUndoSnapshot();
+      for (const id of nodeIds) {
+        const loc = locateNode(doc.nodes, id);
+        if (!loc) continue;
+        const item = loc.parentList[loc.index];
+        const current = new Set(item.tags || []);
+        if (shouldRemove) current.delete(tagId);
+        else current.add(tagId);
+        if (current.size > 0) item.tags = [...current];
+        else delete item.tags;
+      }
+      scheduleAutoSave();
+      renderTree();
+    },
+    onToggleCollapse: (nodeId) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (!loc) return;
+      loc.parentList[loc.index].collapsed = !loc.parentList[loc.index].collapsed;
+      scheduleAutoSave();
+      renderTree();
+    },
+    onAddChild: (parentId) => {
+      const loc = locateNode(doc.nodes, parentId);
+      if (!loc) return;
+      const parent = loc.parentList[loc.index];
+      const childInsidePage = loc.insidePage || parent.kind === "page" || Boolean(parent.page);
+      addChildToNode(parent, childInsidePage);
+    },
+    onAddSibling: (nodeId) => {
+      insertSiblingAfter(nodeId);
+    },
+    onAddTopNode: (kind) => {
+      addTopNode(kind);
+    },
+    onDeleteNodes: (nodeIds) => {
+      if (nodeIds.length === 0) return;
+      if (nodeIds.length === 1) {
+        const loc = locateNode(doc.nodes, nodeIds[0]);
+        const label = loc?.parentList[loc.index]?.title?.trim() || "ノード";
+        removeNode(nodeIds[0]);
+        options.reportStatus(`「${label}」を削除しました（元に戻すで復元できます）。`);
+        return;
+      }
+      pushUndoSnapshot();
+      for (const id of nodeIds) {
+        const loc = locateNode(doc.nodes, id);
+        if (loc) loc.parentList.splice(loc.index, 1);
+      }
+      scheduleAutoSave();
+      renderTree();
+      options.reportStatus(`${nodeIds.length}件のノードを削除しました（元に戻すで復元できます）。`);
+    },
+    onMoveNode: (sourceId, targetId, position) => {
+      pushUndoSnapshot();
+      if (moveNodeRelative(doc.nodes, sourceId, targetId, position)) {
+        scheduleAutoSave();
+        renderTree();
+      }
+    },
+    onMoveNodes: (sourceIds, targetId, position) => {
+      if (sourceIds.length === 0) return;
+      pushUndoSnapshot();
+      let moved = 0;
+      const ordered = position === "after" ? [...sourceIds].reverse() : sourceIds;
+      for (const sid of ordered) {
+        if (sid === targetId) continue;
+        if (moveNodeRelative(doc.nodes, sid, targetId, position)) moved += 1;
+      }
+      if (moved > 0) {
+        scheduleAutoSave();
+        renderTree();
+        options.reportStatus(`${moved}件のノードを移動しました。`);
+      }
+    },
+    onMoveToRoot: (sourceId) => {
+      const loc = locateNode(doc.nodes, sourceId);
+      if (!loc || loc.parentNode === null) return;
+      pushUndoSnapshot();
+      const [moving] = loc.parentList.splice(loc.index, 1);
+      doc.nodes.push(moving);
+      scheduleAutoSave();
+      renderTree();
+      options.reportStatus("ノードをトップレベルへ移動しました。");
+    },
+    onMoveNodesToRoot: (sourceIds) => {
+      if (sourceIds.length === 0) return;
+      pushUndoSnapshot();
+      let moved = 0;
+      for (const sid of sourceIds) {
+        const loc = locateNode(doc.nodes, sid);
+        if (!loc || loc.parentNode === null) continue;
+        const [moving] = loc.parentList.splice(loc.index, 1);
+        doc.nodes.push(moving);
+        moved += 1;
+      }
+      if (moved > 0) {
+        scheduleAutoSave();
+        renderTree();
+        options.reportStatus(`${moved}件のノードをトップレベルへ移動しました。`);
+      }
+    },
+    onFreeMoveNode: (nodeId, x, y) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (!loc) return;
+      pushUndoSnapshot();
+      const item = loc.parentList[loc.index];
+      item.style = { ...(item.style || {}), x: Math.round(x), y: Math.round(y) };
+      scheduleAutoSave();
+      renderTree();
+    },
+    onFreeMoveNodes: (moves) => {
+      if (moves.length === 0) return;
+      pushUndoSnapshot();
+      for (const m of moves) {
+        const loc = locateNode(doc.nodes, m.id);
+        if (!loc) continue;
+        const item = loc.parentList[loc.index];
+        item.style = { ...(item.style || {}), x: Math.round(m.x), y: Math.round(m.y) };
+      }
+      scheduleAutoSave();
+      renderTree();
+      options.reportStatus(`${moves.length}件のノードをまとめて移動しました。`);
+    },
+    onFreeMoveRoot: (x, y) => {
+      pushUndoSnapshot();
+      doc.root_style = { ...(doc.root_style || {}), x: Math.round(x), y: Math.round(y) };
+      scheduleAutoSave();
+      renderTree();
+    },
+    onResetFreePositions: () => {
+      pushUndoSnapshot();
+      const nextRoot = clearOutlineFreePosition(doc.root_style);
+      if (nextRoot) doc.root_style = nextRoot;
+      else delete doc.root_style;
+      const walk = (items: OutlineNodeItem[]) => {
+        for (const item of items) {
+          const next = clearOutlineFreePosition(item.style);
+          if (next) item.style = next;
+          else delete item.style;
+          walk(item.children);
+        }
+      };
+      walk(doc.nodes);
+      scheduleAutoSave();
+      renderTree();
+      options.reportStatus("フリー配置の座標を整列リセットしました。");
+    },
+    onAiCreatePages: () => {
+      if (collectPageNodes(doc.nodes).length === 0) {
+        openAiSuggestDialog();
+      } else {
+        void runManuscriptGeneration("all", undefined, true);
+      }
+    },
+    onAiExpandNode: (nodeId) => {
+      const loc = locateNode(doc.nodes, nodeId);
+      if (loc) openAiExpandDialog(loc.parentList[loc.index]);
+    },
+    onReportStatus: (message, isError) => options.reportStatus(message, isError),
+  });
 
   function renderTree(): void {
     closePopover();
     updateToolbarCounts();
-    headingChecks.length = 0;
     treeContainer.replaceChildren();
+    treeContainer.classList.toggle("is-map-view", doc.nodes.length > 0);
 
     if (doc.nodes.length === 0) {
       const onboarding = document.createElement("div");
       onboarding.className = "outline-onboarding-card";
       const h = document.createElement("h3");
-      h.textContent = "アウトラインはまだ空です";
+      h.textContent = "マインドマップはまだ空です";
       const p = document.createElement("p");
       p.className = "muted";
       p.textContent =
-        "ページを追加して書き始めるか、AIたたき台・テンプレート・既存原稿の取り込みから始められます。";
+        "トピックを追加して思考を整理するか、AIたたき台・テンプレート・既存原稿の取り込みから始められます。";
       const btns = document.createElement("div");
       btns.className = "actions";
 
       const startBlank = document.createElement("button");
       startBlank.type = "button";
       startBlank.className = "primary";
-      startBlank.textContent = "＋ 最初のページを追加";
+      startBlank.textContent = "＋ 最初のトピックを追加";
       startBlank.onclick = () => addTopNode("page");
 
       const startTemplate = document.createElement("button");
@@ -748,629 +953,32 @@ export function setupOutlineEditor(
       return;
     }
 
-    const duplicatePages = collectDuplicatePages(doc.nodes);
     const hasActiveFilter = Boolean(searchQuery.trim()) || filterMode !== "all";
     const visibleTopNodes = hasActiveFilter
       ? doc.nodes.filter((node) => nodeMatchesFilter(node, searchQuery, filterMode, pageStates))
       : doc.nodes;
 
     if (visibleTopNodes.length === 0) {
+      treeContainer.classList.remove("is-map-view");
       const emptyFilter = document.createElement("p");
       emptyFilter.className = "muted outline-filter-empty";
-      emptyFilter.textContent = "条件に一致する項目がありません。";
+      emptyFilter.textContent = "条件に一致するノードがありません。";
       treeContainer.append(emptyFilter);
       return;
     }
 
-    const rootList = document.createElement("div");
-    rootList.className = "outline-node-list outline-root-list";
-    visibleTopNodes.forEach((node) => {
-      rootList.append(renderNodeElement(node, 0, false, null, duplicatePages));
-    });
-    treeContainer.append(rootList);
-  }
-
-  function clearDropIndicators(): void {
-    treeContainer
-      .querySelectorAll(".is-drop-before, .is-drop-inside, .is-drop-after, .is-dragging")
-      .forEach((el) =>
-        el.classList.remove("is-drop-before", "is-drop-inside", "is-drop-after", "is-dragging"),
-      );
-  }
-
-  function kindBadgeLabel(node: OutlineNodeItem, depth: number, insidePage: boolean): string {
-    if (node.kind === "page") return "ページ";
-    if (node.kind === "section") return "章";
-    if (node.kind === "point") return "要点";
-    return insidePage ? `H${Math.min(depth + 1, 6)}` : "見出し";
-  }
-
-  function renderNodeElement(
-    node: OutlineNodeItem,
-    depth: number,
-    insidePage: boolean,
-    ownerPagePath: string | null,
-    duplicatePages: Set<string>,
-  ): HTMLElement {
-    const wrapper = document.createElement("div");
-    wrapper.className = `outline-node-item kind-${node.kind}${selectedPageIds.has(node.id) ? " is-selected" : ""}`;
-    wrapper.dataset.nodeId = node.id;
-    wrapper.dataset.depth = String(depth);
-
-    const row = document.createElement("div");
-    row.className = "outline-node-row";
-    row.draggable = !busy;
-
-    // Drag & Drop handlers
-    row.ondragstart = (event) => {
-      if (busy) return;
-      const target = event.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) {
-        event.preventDefault();
-        return;
-      }
-      draggedNodeId = node.id;
-      row.classList.add("is-dragging");
-      event.dataTransfer?.setData("application/x-munin-outline-node", node.id);
-      if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-    };
-    row.ondragover = (event) => {
-      if (!draggedNodeId || draggedNodeId === node.id) return;
-      event.preventDefault();
-      const rect = row.getBoundingClientRect();
-      const ratio = (event.clientY - rect.top) / Math.max(rect.height, 1);
-      row.classList.remove("is-drop-before", "is-drop-inside", "is-drop-after");
-      if (ratio < 0.28) row.classList.add("is-drop-before");
-      else if (ratio > 0.72) row.classList.add("is-drop-after");
-      else row.classList.add("is-drop-inside");
-    };
-    row.ondragleave = () => {
-      row.classList.remove("is-drop-before", "is-drop-inside", "is-drop-after");
-    };
-    row.ondrop = (event) => {
-      event.preventDefault();
-      const sourceId =
-        event.dataTransfer?.getData("application/x-munin-outline-node") || draggedNodeId;
-      const pos: "before" | "inside" | "after" = row.classList.contains("is-drop-before")
-        ? "before"
-        : row.classList.contains("is-drop-after")
-          ? "after"
-          : "inside";
-      clearDropIndicators();
-      draggedNodeId = null;
-      if (!sourceId || sourceId === node.id) return;
-      pushUndoSnapshot();
-      const moved = moveNodeRelative(doc.nodes, sourceId, node.id, pos);
-      if (!moved) {
-        undoStack.pop();
-        return;
-      }
-      scheduleAutoSave();
-      renderTree();
-      focusNodeInput(sourceId);
-      options.reportStatus("アウトライン項目を移動しました。");
-    };
-    row.ondragend = () => {
-      draggedNodeId = null;
-      clearDropIndicators();
-    };
-
-    // Subtle drag handle
-    const dragHandle = document.createElement("span");
-    dragHandle.className = "outline-drag-handle";
-    dragHandle.textContent = "⋮⋮";
-    dragHandle.title = "ドラッグして移動";
-    dragHandle.setAttribute("aria-hidden", "true");
-
-    // Collapse toggle
-    const foldBtn = document.createElement("button");
-    foldBtn.type = "button";
-    foldBtn.className = "outline-fold-btn";
-    if (node.children.length > 0) {
-      foldBtn.textContent = node.collapsed ? "▸" : "▾";
-      foldBtn.title = node.collapsed ? "展開" : "折りたたむ";
-      foldBtn.setAttribute("aria-label", foldBtn.title);
-      foldBtn.onclick = () => {
-        node.collapsed = !node.collapsed;
-        scheduleAutoSave();
-        renderTree();
-      };
-    } else {
-      foldBtn.textContent = node.kind === "point" ? "•" : "·";
-      foldBtn.disabled = true;
-      foldBtn.tabIndex = -1;
-      foldBtn.setAttribute("aria-hidden", "true");
-    }
-
-    // Compact clickable Kind Pill (click cycles or opens quick kind menu)
-    const kindPill = document.createElement("button");
-    kindPill.type = "button";
-    kindPill.className = `outline-kind-pill kind-${node.kind}`;
-    kindPill.textContent = kindBadgeLabel(node, depth, insidePage);
-    kindPill.title = "クリックして項目の種類を変更";
-    kindPill.onclick = () => {
-      const allowedKinds: Array<[OutlineNodeKind, string]> = insidePage
-        ? [
-            ["heading", `見出し (H${Math.min(depth + 1, 6)})`],
-            ["point", "要点メモ"],
-          ]
-        : [
-            ["page", "ページ"],
-            ["section", "章グループ"],
-            ["heading", "見出し"],
-          ];
-      openActionPopover(kindPill, [
-        allowedKinds.map(([val, label]) => ({
-          label,
-          checked: node.kind === val,
-          onSelect: () => {
-            if (node.kind === val) return;
-            pushUndoSnapshot();
-            node.kind = val;
-            if (val === "page") {
-              if (!node.page) node.page = suggestPagePath(node.title, doc.nodes);
-              for (const child of node.children) sanitizeSubtreeInsidePage(child);
-            } else {
-              delete node.page;
-              selectedPageIds.delete(node.id);
-            }
-            scheduleAutoSave();
-            renderTree();
-            focusNodeInput(node.id);
-          },
-        })),
-      ]);
-    };
-
-    // Title Input
-    const titleField = document.createElement("input");
-    titleField.type = "text";
-    titleField.className = "outline-node-title-input";
-    titleField.dataset.nodeId = node.id;
-    titleField.value = node.title;
-    titleField.placeholder =
-      node.kind === "page"
-        ? "ページタイトル"
-        : node.kind === "section"
-          ? "章グループ名"
-          : node.kind === "point"
-            ? "要点・注意事項"
-            : "見出しタイトル";
-    titleField.setAttribute("aria-label", `${node.kind}のタイトル`);
-    titleField.oninput = () => {
-      node.title = titleField.value;
-      headingChecks.forEach((update) => update());
-      scheduleAutoSave();
-    };
-    titleField.onkeydown = (event) => handleNodeTitleKeydown(event, node);
-
-    row.append(dragHandle, foldBtn, kindPill, titleField);
-
-    // Page-specific compact metadata (path + status pill + existing badge)
-    const cleanPageKey = node.kind === "page" ? (node.page || "").replace(/^\/+/, "") : "";
-    if (node.kind === "page") {
-      const pagePathInput = document.createElement("input");
-      pagePathInput.type = "text";
-      pagePathInput.className = "outline-page-path-input";
-      pagePathInput.value = node.page || "";
-      pagePathInput.placeholder = "index.md";
-      pagePathInput.title = "ファイルパス（docs相対）";
-      pagePathInput.setAttribute("aria-label", `${node.title || "ページ"}のファイルパス`);
-      pagePathInput.onchange = () => {
-        void (async () => {
-          const prevPath = (node.page || "").replace(/^\/+/, "");
-          const val = pagePathInput.value.trim().replace(/\\/g, "/");
-          const nextPath = val
-            ? val.toLowerCase().endsWith(".md")
-              ? val
-              : `${val}.md`
-            : suggestPagePath(node.title, doc.nodes);
-          if (prevPath === nextPath) return;
-
-          if (prevPath && pageStates[prevPath]?.exists && options.moveExistingPageFile) {
-            const shouldMove = await confirmAction(
-              `既存の原稿ファイル「${prevPath}」を「${nextPath}」へ移動し、関連するMarkdownリンクも自動更新しますか？\n（「キャンセル」を選ぶとファイルは移動せず、アウトラインのパスのみ変更します）`,
-              "ファイルも移動する",
-            );
-            if (shouldMove) {
-              try {
-                const moved = await options.moveExistingPageFile(prevPath, nextPath);
-                if (!moved) {
-                  pagePathInput.value = prevPath;
-                  return;
-                }
-              } catch (error) {
-                options.reportStatus(`ファイル移動に失敗しました: ${formatErr(error)}`, true);
-                pagePathInput.value = prevPath;
-                return;
-              }
-            }
-          }
-
-          pushUndoSnapshot();
-          node.page = nextPath;
-          scheduleAutoSave();
-          renderTree();
-        })();
-      };
-      row.append(pagePathInput);
-
-      if (cleanPageKey && duplicatePages.has(cleanPageKey.toLowerCase())) {
-        const dupBadge = document.createElement("span");
-        dupBadge.className = "outline-page-status-badge is-duplicate";
-        dupBadge.textContent = "重複";
-        dupBadge.title = "別のページ項目と同じファイルパスが設定されています。";
-        row.append(dupBadge);
-      }
-
-      if (node.status) {
-        const statusPill = document.createElement("span");
-        statusPill.className = `outline-status-pill status-${node.status}`;
-        statusPill.textContent = OUTLINE_STATUS_LABELS[node.status];
-        row.append(statusPill);
-      }
-
-      const stateInfo = cleanPageKey ? pageStates[cleanPageKey] : undefined;
-      if (stateInfo?.exists) {
-        const openExistingBtn = document.createElement("button");
-        openExistingBtn.type = "button";
-        openExistingBtn.className = "outline-page-status-badge is-existing";
-        openExistingBtn.textContent = `${stateInfo.char_count}字`;
-        openExistingBtn.title = `原稿あり（${stateInfo.char_count}文字）— クリックしてエディタで開く`;
-        openExistingBtn.onclick = () => {
-          if (cleanPageKey) void options.openPageInEditor(cleanPageKey);
-        };
-        row.append(openExistingBtn);
-      } else {
-        const newBadge = document.createElement("span");
-        newBadge.className = "outline-page-status-badge is-new";
-        newBadge.textContent = "未作成";
-        row.append(newBadge);
-      }
-    }
-
-    // Minimal inline indicators (note / asset count) + Hover-reveal "+" & "⋯" menu
-    const rowActions = document.createElement("div");
-    rowActions.className = "outline-row-actions";
-
-    const hasNote = Boolean(node.note && node.note.trim());
-    const isNoteEditing = expandedNotes.has(node.id);
-    if (hasNote || isNoteEditing) {
-      const noteToggle = document.createElement("button");
-      noteToggle.type = "button";
-      noteToggle.className = `outline-row-btn outline-subtle-pill${isNoteEditing ? " is-active" : ""}`;
-      noteToggle.textContent = "メモ";
-      noteToggle.title = isNoteEditing ? "メモ編集を閉じる" : "メモを編集";
-      noteToggle.onclick = () => {
-        if (expandedNotes.has(node.id)) expandedNotes.delete(node.id);
-        else expandedNotes.add(node.id);
-        renderTree();
-      };
-      rowActions.append(noteToggle);
-    }
-
-    const assetCount = node.assets?.length ?? 0;
-    if (assetCount > 0) {
-      const assetPill = document.createElement("button");
-      assetPill.type = "button";
-      assetPill.className = "outline-row-btn outline-subtle-pill";
-      assetPill.textContent = `🖼 ${assetCount}`;
-      assetPill.title = "紐づけ済みの画像・撮影予定を編集";
-      assetPill.onclick = () => openAssetLinkDialog(node);
-      rowActions.append(assetPill);
-    }
-
-    const addChildBtn = document.createElement("button");
-    addChildBtn.type = "button";
-    addChildBtn.className = "outline-row-btn outline-hover-btn";
-    addChildBtn.textContent = "＋";
-    addChildBtn.title = "子項目を追加";
-    addChildBtn.setAttribute("aria-label", `「${node.title || "項目"}」に子項目を追加`);
-    addChildBtn.disabled = busy;
-    addChildBtn.onclick = () => addChildToNode(node, insidePage || node.kind === "page");
-
-    const moreBtn = document.createElement("button");
-    moreBtn.type = "button";
-    moreBtn.className = "outline-row-btn outline-more-btn";
-    moreBtn.textContent = "⋯";
-    moreBtn.title = "詳細操作（生成・AI展開・メモ・画像・ステータス・複製・削除）";
-    moreBtn.setAttribute("aria-label", `「${node.title || "項目"}」の操作メニュー`);
-    moreBtn.disabled = busy;
-    moreBtn.onclick = () => {
-      const primaryGroup: MenuItemSpec[] = [];
-      if (insidePage && node.kind === "heading" && ownerPagePath) {
-        const positions = pageStates[ownerPagePath]?.heading_positions || [];
-        const matchPos = positions.find((p) => p.title === node.title.trim());
-        if (matchPos && options.openPageHeadingInEditor) {
-          primaryGroup.push({
-            label: "原稿の該当箇所へ移動",
-            onSelect: () =>
-              void options.openPageHeadingInEditor!(ownerPagePath, matchPos.start, matchPos.heading_end),
-          });
-        }
-      }
-      if (node.kind === "section") {
-        primaryGroup.push({
-          label: "この章をAI生成",
-          disabled: collectPageNodes(node.children).length === 0,
-          onSelect: () => void runSectionGroupGeneration(node),
-        });
-      } else if (node.kind === "page") {
-        primaryGroup.push({
-          label: "このページをAI生成",
-          onSelect: () => void runManuscriptGeneration("page", node.id, true),
-        });
-      } else if (insidePage && node.kind === "heading") {
-        primaryGroup.push({
-          label: "この節をAI生成",
-          onSelect: () => void runManuscriptGeneration("section", node.id, true),
-        });
-      }
-      primaryGroup.push({
-        label: "AI展開（子項目を提案）…",
-        onSelect: () => openAiExpandDialog(node),
-      });
-
-      const editGroup: MenuItemSpec[] = [
-        {
-          label: isNoteEditing ? "メモ編集を閉じる" : "メモを編集",
-          onSelect: () => {
-            if (expandedNotes.has(node.id)) expandedNotes.delete(node.id);
-            else expandedNotes.add(node.id);
-            renderTree();
-          },
-        },
-        {
-          label: assetCount > 0 ? `画像・撮影予定（${assetCount}件）…` : "画像・撮影予定を紐づけ…",
-          onSelect: () => openAssetLinkDialog(node),
-        },
-        {
-          label: "複製",
-          onSelect: () => duplicateNode(node.id),
-        },
-        {
-          label: "階層を1段上げる (Shift+Tab)",
-          disabled: depth === 0,
-          onSelect: () => outdentNode(node.id),
-        },
-        {
-          label: "階層を1段下げる (Tab)",
-          onSelect: () => indentNode(node.id),
-        },
-      ];
-
-      const pageMetaGroup: MenuItemSpec[] = [];
-      if (node.kind === "page") {
-        pageMetaGroup.push({
-          label: "一括生成の対象に選択",
-          checked: selectedPageIds.has(node.id),
-          onSelect: () => {
-            if (selectedPageIds.has(node.id)) selectedPageIds.delete(node.id);
-            else selectedPageIds.add(node.id);
-            renderTree();
-          },
-        });
-        for (const st of ["todo", "draft", "review", "done"] as const) {
-          pageMetaGroup.push({
-            label: `状態：${OUTLINE_STATUS_LABELS[st]}`,
-            checked: node.status === st,
-            onSelect: () => {
-              pushUndoSnapshot();
-              if (node.status === st) delete node.status;
-              else node.status = st;
-              scheduleAutoSave();
-              renderTree();
-            },
-          });
-        }
-      }
-
-      const dangerGroup: MenuItemSpec[] = [
-        {
-          label: "この項目を削除",
-          danger: true,
-          onSelect: () => void confirmAndRemoveNode(node),
-        },
-      ];
-
-      openActionPopover(moreBtn, [primaryGroup, editGroup, pageMetaGroup, dangerGroup]);
-    };
-
-    rowActions.append(addChildBtn, moreBtn);
-    row.append(rowActions);
-    wrapper.append(row);
-
-    // Subtle 1-line note preview when note exists and editor is collapsed
-    if (hasNote && !isNoteEditing) {
-      const notePreview = document.createElement("button");
-      notePreview.type = "button";
-      notePreview.className = "outline-note-preview";
-      notePreview.textContent = node.note.trim().replace(/\s+/g, " ");
-      notePreview.title = "クリックしてメモを編集";
-      notePreview.onclick = () => {
-        expandedNotes.add(node.id);
-        renderTree();
-      };
-      wrapper.append(notePreview);
-    }
-
-    // Heading drift check + repair actions
-    if (node.kind === "page" && node.page) {
-      const page = node.page.replace(/^\/+/, "");
-      const details = document.createElement("details");
-      details.className = "outline-heading-check";
-      const summary = document.createElement("summary");
-      const differences = document.createElement("ul");
-      const repairBar = document.createElement("div");
-      repairBar.className = "outline-drift-actions";
-      details.append(summary, differences, repairBar);
-      wrapper.append(details);
-      const update = () => {
-        const actual = pageStates[page]?.headings;
-        const expected = plannedHeadings(node.children);
-        const missing = actual ? unmatchedHeadings(expected, actual) : [];
-        const extra = actual ? unmatchedHeadings(actual, expected) : [];
-        details.hidden = missing.length + extra.length === 0;
-        if (details.hidden) return;
-        summary.textContent = `見出しのずれ（${missing.length + extra.length}件）`;
-        differences.replaceChildren();
-        repairBar.replaceChildren();
-        for (const [label, titles] of [["原稿にない見出し", missing], ["原稿にだけある見出し", extra]] as const) {
-          for (const title of titles) {
-            const item = document.createElement("li");
-            item.textContent = `${label}：${title}`;
-            differences.append(item);
-          }
-        }
-        if (extra.length > 0) {
-          const pullBtn = document.createElement("button");
-          pullBtn.type = "button";
-          pullBtn.className = "outline-row-btn";
-          pullBtn.textContent = `原稿の見出し ${extra.length}件を追加`;
-          pullBtn.onclick = () => {
-            pushUndoSnapshot();
-            node.collapsed = false;
-            for (const title of extra) {
-              node.children.push({
-                id: createNodeId(),
-                title,
-                note: "",
-                kind: "heading",
-                children: [],
-              });
-            }
-            scheduleAutoSave();
-            renderTree();
-            options.reportStatus(`${extra.length} 件の見出しをアウトラインへ追加しました。`);
-          };
-          repairBar.append(pullBtn);
-        }
-        if (missing.length > 0) {
-          const pushSkelBtn = document.createElement("button");
-          pushSkelBtn.type = "button";
-          pushSkelBtn.className = "outline-row-btn";
-          pushSkelBtn.textContent = "不足見出しを骨格追記";
-          pushSkelBtn.onclick = () => void runManuscriptGeneration("page", node.id, false);
-          repairBar.append(pushSkelBtn);
-        }
-        const reimportBtn = document.createElement("button");
-        reimportBtn.type = "button";
-        reimportBtn.className = "outline-row-btn";
-        reimportBtn.textContent = "このページを再取り込み";
-        reimportBtn.onclick = () => void handleReimportSinglePage(node);
-        repairBar.append(reimportBtn);
-      };
-      headingChecks.push(update);
-      update();
-    }
-
-    // Expandable Note Editor (only when explicitly opened)
-    if (isNoteEditing) {
-      const noteWrap = document.createElement("div");
-      noteWrap.className = "outline-node-note-wrap";
-      const noteInput = document.createElement("textarea");
-      noteInput.className = "outline-node-note-input";
-      noteInput.rows = Math.min(5, Math.max(2, (node.note.match(/\n/g)?.length ?? 0) + 1));
-      noteInput.placeholder = "この項目で説明する要点・前提・注意点・AIへの指示メモ…";
-      noteInput.setAttribute("aria-label", `${node.title || "項目"}の要点メモ`);
-      noteInput.value = node.note || "";
-      noteInput.oninput = () => {
-        node.note = noteInput.value;
-        scheduleAutoSave();
-      };
-      noteWrap.append(noteInput);
-      wrapper.append(noteWrap);
-    }
-
-    // Children
-    if (!node.collapsed && node.children.length > 0) {
-      const hasActiveFilter = Boolean(searchQuery.trim()) || filterMode !== "all";
-      const visibleChildren = hasActiveFilter
-        ? node.children.filter((c) => nodeMatchesFilter(c, searchQuery, filterMode, pageStates))
-        : node.children;
-      if (visibleChildren.length > 0) {
-        const childrenWrap = document.createElement("div");
-        childrenWrap.className = "outline-node-children";
-        const nextInsidePage = insidePage || node.kind === "page" || Boolean(node.page);
-        const nextOwnerPage = node.kind === "page" ? cleanPageKey || null : ownerPagePath;
-        visibleChildren.forEach((child) => {
-          childrenWrap.append(
-            renderNodeElement(child, depth + 1, nextInsidePage, nextOwnerPage, duplicatePages),
-          );
-        });
-        wrapper.append(childrenWrap);
-      }
-    }
-
-    return wrapper;
-  }
-
-  function handleNodeTitleKeydown(event: KeyboardEvent, node: OutlineNodeItem): void {
-    if (event.isComposing || event.keyCode === 229 || busy) return;
-
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
-      event.preventDefault();
-      if (event.shiftKey) performRedo();
-      else performUndo();
-      return;
-    }
-
-    if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
-      event.preventDefault();
-      insertSiblingAfter(node.id);
-      return;
-    }
-
-    if (event.key === "Tab") {
-      event.preventDefault();
-      if (event.shiftKey) outdentNode(node.id);
-      else indentNode(node.id);
-      return;
-    }
-
-    if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
-      event.preventDefault();
-      moveNodeVertical(node.id, event.key === "ArrowUp" ? -1 : 1);
-      return;
-    }
-
-    if (!event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
-      const allInputs = [...treeContainer.querySelectorAll<HTMLInputElement>("input.outline-node-title-input")];
-      const idx = allInputs.findIndex((el) => el.dataset.nodeId === node.id);
-      const target = event.key === "ArrowUp" ? allInputs[idx - 1] : allInputs[idx + 1];
-      if (target) {
-        event.preventDefault();
-        target.focus();
-      }
-      return;
-    }
-
-    if (
-      event.key === "Backspace" &&
-      node.title === "" &&
-      !node.note.trim() &&
-      node.children.length === 0
-    ) {
-      const allInputs = [...treeContainer.querySelectorAll<HTMLInputElement>("input.outline-node-title-input")];
-      if (allInputs.length > 1) {
-        event.preventDefault();
-        const idx = allInputs.findIndex((el) => el.dataset.nodeId === node.id);
-        const prevId = allInputs[Math.max(0, idx - 1)]?.dataset.nodeId;
-        removeNode(node.id, prevId);
-      }
-    }
+    outlineMap.render(treeContainer);
   }
 
   function addTopNode(kind: "page" | "section"): void {
     pushUndoSnapshot();
     const id = createNodeId();
-    const defaultTitle = kind === "page" ? "" : "新しい章";
+    const defaultTitle = kind === "section" ? "新しいテーマ" : "新しいトピック";
     const newNode: OutlineNodeItem = {
       id,
       title: defaultTitle,
       note: "",
       kind,
-      ...(kind === "page" ? { page: suggestPagePath("page", doc.nodes), status: "todo" as const } : {}),
       children: [],
     };
     doc.nodes.push(newNode);
@@ -1379,21 +987,21 @@ export function setupOutlineEditor(
     focusNodeInput(id);
   }
 
-  function addChildToNode(parent: OutlineNodeItem, childInsidePage: boolean): void {
+  function addChildToNode(parent: OutlineNodeItem, _childInsidePage = false): void {
     pushUndoSnapshot();
     parent.collapsed = false;
     const id = createNodeId();
-    const childKind: OutlineNodeKind = childInsidePage
-      ? parent.kind === "heading"
-        ? "point"
-        : "heading"
-      : "page";
+    const childKind: OutlineNodeKind =
+      parent.kind === "section"
+        ? "page"
+        : parent.kind === "page"
+          ? "heading"
+          : "point";
     const child: OutlineNodeItem = {
       id,
       title: "",
       note: "",
       kind: childKind,
-      ...(childKind === "page" ? { page: suggestPagePath("page", doc.nodes), status: "todo" as const } : {}),
       children: [],
     };
     parent.children.push(child);
@@ -1407,20 +1015,12 @@ export function setupOutlineEditor(
     if (!loc) return;
     pushUndoSnapshot();
     const current = loc.parentList[loc.index];
-    const nextKind: OutlineNodeKind = loc.insidePage
-      ? current.kind === "point"
-        ? "point"
-        : "heading"
-      : current.kind === "section"
-        ? "section"
-        : "page";
     const id = createNodeId();
     const created: OutlineNodeItem = {
       id,
       title: "",
       note: "",
-      kind: nextKind,
-      ...(nextKind === "page" ? { page: suggestPagePath("page", doc.nodes), status: "todo" as const } : {}),
+      kind: current.kind,
       children: [],
     };
     loc.parentList.splice(loc.index + 1, 0, created);
@@ -1429,87 +1029,11 @@ export function setupOutlineEditor(
     focusNodeInput(id);
   }
 
-  function duplicateNode(nodeId: string): void {
-    const loc = locateNode(doc.nodes, nodeId);
-    if (!loc) return;
-    pushUndoSnapshot();
-    const copy = duplicateSubtree(loc.parentList[loc.index], doc.nodes);
-    loc.parentList.splice(loc.index + 1, 0, copy);
-    scheduleAutoSave();
-    renderTree();
-    focusNodeInput(copy.id);
-    options.reportStatus("アウトライン項目を複製しました。");
-  }
-
-  function indentNode(nodeId: string): void {
-    const loc = locateNode(doc.nodes, nodeId);
-    if (!loc || loc.index === 0) return;
-    pushUndoSnapshot();
-    const prevSibling = loc.parentList[loc.index - 1];
-    const [moving] = loc.parentList.splice(loc.index, 1);
-    prevSibling.collapsed = false;
-    const targetInsidePage =
-      loc.insidePage || prevSibling.kind === "page" || Boolean(prevSibling.page);
-    if (targetInsidePage) {
-      sanitizeSubtreeInsidePage(moving);
-    }
-    prevSibling.children.push(moving);
-    scheduleAutoSave();
-    renderTree();
-    focusNodeInput(nodeId);
-  }
-
-  function outdentNode(nodeId: string): void {
-    const loc = locateNode(doc.nodes, nodeId);
-    if (!loc || !loc.parentNode) return;
-    const parentLoc = locateNode(doc.nodes, loc.parentNode.id);
-    if (!parentLoc) return;
-    pushUndoSnapshot();
-    const [moving] = loc.parentList.splice(loc.index, 1);
-    if (!parentLoc.insidePage && moving.kind === "point") {
-      moving.kind = "heading";
-    }
-    parentLoc.parentList.splice(parentLoc.index + 1, 0, moving);
-    scheduleAutoSave();
-    renderTree();
-    focusNodeInput(nodeId);
-  }
-
-  function moveNodeVertical(nodeId: string, delta: -1 | 1): void {
-    const loc = locateNode(doc.nodes, nodeId);
-    if (!loc) return;
-    const targetIdx = loc.index + delta;
-    if (targetIdx < 0 || targetIdx >= loc.parentList.length) return;
-    pushUndoSnapshot();
-    const [moving] = loc.parentList.splice(loc.index, 1);
-    loc.parentList.splice(targetIdx, 0, moving);
-    scheduleAutoSave();
-    renderTree();
-    focusNodeInput(nodeId);
-  }
-
-  async function confirmAndRemoveNode(node: OutlineNodeItem): Promise<void> {
-    if (node.children.length > 0 || node.kind === "page" || node.kind === "section") {
-      const extraNote =
-        node.kind === "page"
-          ? "\n（※アウトライン上の項目のみ削除され、原稿ファイル自体は削除されません）"
-          : "";
-      const ok = await confirmAction(
-        `「${node.title || "無題の項目"}」${node.children.length > 0 ? `と子項目 ${node.children.length} 件` : ""}をアウトラインから削除しますか？${extraNote}`,
-        "削除する",
-      );
-      if (!ok) return;
-    }
-    removeNode(node.id);
-  }
-
   function removeNode(nodeId: string, focusAfterId?: string): void {
     const loc = locateNode(doc.nodes, nodeId);
     if (!loc) return;
     pushUndoSnapshot();
     loc.parentList.splice(loc.index, 1);
-    expandedNotes.delete(nodeId);
-    selectedPageIds.delete(nodeId);
     scheduleAutoSave();
     renderTree();
     if (focusAfterId) focusNodeInput(focusAfterId);
@@ -1645,142 +1169,6 @@ export function setupOutlineEditor(
       setBusyState(false);
       updateToolbarCounts();
     }
-  }
-
-  async function handleReimportSinglePage(pageNode: OutlineNodeItem): Promise<void> {
-    const root = options.getProjectRoot();
-    if (!root || busy || !pageNode.page) return;
-    clearRecovery();
-    setBusyState(true, `${pageNode.page} を再取り込みしています…`);
-    try {
-      const raw = await options.rpc("outline-import-page", { page: pageNode.page }, root);
-      if (root !== options.getProjectRoot()) return;
-      const parsed = JSON.parse(raw) as {
-        title: string;
-        children: OutlineNodeItem[];
-        page_states?: Record<string, PageStateInfo>;
-      };
-      pushUndoSnapshot();
-      const loc = locateNode(doc.nodes, pageNode.id);
-      if (loc) {
-        const target = loc.parentList[loc.index];
-        target.children = cloneNodes(parsed.children);
-        if (parsed.title) target.title = parsed.title;
-      }
-      if (parsed.page_states) pageStates = parsed.page_states;
-      await persistOutline(root, cloneDoc(doc), false);
-      renderTree();
-      options.reportStatus(`${pageNode.page} の見出し構成を原稿から再取り込みしました。`);
-    } catch (error) {
-      options.reportStatus(formatErr(error), true);
-    } finally {
-      setBusyState(false);
-      updateToolbarCounts();
-    }
-  }
-
-  function openAssetLinkDialog(node: OutlineNodeItem): void {
-    const { dialog, body } = featureDialog(`画像・撮影予定の紐づけ：${node.title || "項目"}`);
-    dialog.id = "outline-asset-dialog";
-    dialog.dataset.dialogInitialWidth = "560";
-
-    const currentAssets = [...(node.assets || [])];
-    const availableAssets = options.listProjectAssets ? options.listProjectAssets() : [];
-
-    const desc = document.createElement("p");
-    desc.className = "muted";
-    desc.textContent =
-      "プロジェクト内の画像ファイル、または撮影予定の画面メモを紐づけると、AI原稿生成や骨格出力に反映されます。";
-
-    const listEl = document.createElement("div");
-    listEl.className = "outline-asset-dialog-list";
-
-    const renderList = () => {
-      listEl.replaceChildren();
-      if (currentAssets.length === 0) {
-        const empty = document.createElement("p");
-        empty.className = "muted";
-        empty.textContent = "紐づけられた画像・撮影予定はありません。";
-        listEl.append(empty);
-        return;
-      }
-      currentAssets.forEach((entry, idx) => {
-        const row = document.createElement("div");
-        row.className = "outline-asset-dialog-row";
-        const span = document.createElement("span");
-        span.textContent = entry;
-        const rm = document.createElement("button");
-        rm.type = "button";
-        rm.className = "outline-row-btn outline-delete-btn";
-        rm.textContent = "削除";
-        rm.onclick = () => {
-          currentAssets.splice(idx, 1);
-          renderList();
-        };
-        row.append(span, rm);
-        listEl.append(row);
-      });
-    };
-
-    const addControls = document.createElement("div");
-    addControls.className = "outline-asset-add-row";
-    const memoInput = document.createElement("input");
-    memoInput.type = "text";
-    memoInput.placeholder = "画像パス（例: assets/top.png）または撮影予定メモ";
-    const addMemoBtn = document.createElement("button");
-    addMemoBtn.type = "button";
-    addMemoBtn.textContent = "追加";
-    addMemoBtn.onclick = () => {
-      const val = memoInput.value.trim();
-      if (!val || currentAssets.includes(val)) return;
-      currentAssets.push(val);
-      memoInput.value = "";
-      renderList();
-    };
-    addControls.append(memoInput, addMemoBtn);
-
-    if (availableAssets.length > 0) {
-      const pickWrap = document.createElement("div");
-      pickWrap.className = "outline-asset-add-row";
-      const pickSelect = document.createElement("select");
-      for (const a of availableAssets) pickSelect.add(new Option(a, a));
-      const pickBtn = document.createElement("button");
-      pickBtn.type = "button";
-      pickBtn.textContent = "既存画像を追加";
-      pickBtn.onclick = () => {
-        const val = pickSelect.value;
-        if (!val || currentAssets.includes(val)) return;
-        currentAssets.push(val);
-        renderList();
-      };
-      pickWrap.append(pickSelect, pickBtn);
-      body.append(desc, listEl, pickWrap, addControls);
-    } else {
-      body.append(desc, listEl, addControls);
-    }
-
-    const actions = document.createElement("div");
-    actions.className = "actions dialog-actions";
-    const cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.textContent = "キャンセル";
-    cancelBtn.onclick = () => dialog.close();
-    const saveBtn = document.createElement("button");
-    saveBtn.type = "button";
-    saveBtn.className = "primary";
-    saveBtn.textContent = "反映する";
-    saveBtn.onclick = () => {
-      pushUndoSnapshot();
-      if (currentAssets.length > 0) node.assets = currentAssets;
-      else delete node.assets;
-      scheduleAutoSave();
-      renderTree();
-      dialog.close();
-    };
-    actions.append(cancelBtn, saveBtn);
-    body.append(actions);
-    renderList();
-    memoInput.focus();
   }
 
   function openMarkdownIoDialog(): void {
@@ -2429,12 +1817,6 @@ export function setupOutlineEditor(
     body.append(actions);
   }
 
-  async function runSectionGroupGeneration(sectionNode: OutlineNodeItem): Promise<void> {
-    const targets = collectPageNodes(sectionNode.children);
-    if (targets.length === 0) return;
-    await runSelectedPagesGeneration(targets, true, "");
-  }
-
   async function runSelectedPagesGeneration(
     targetPages: OutlineNodeItem[],
     useAi: boolean,
@@ -2558,7 +1940,7 @@ export function setupOutlineEditor(
         const key = (n.page || "").replace(/^\/+/, "");
         return !key || !pageStates[key]?.exists;
       });
-      const checkedPages = allPages.filter((n) => selectedPageIds.has(n.id));
+      const checkedPages: OutlineNodeItem[] = [];
 
       if (useAi && !retryFeedback) {
         const confirmed = await askGenerationOptionsDialog(
@@ -3070,8 +2452,6 @@ export function setupOutlineEditor(
         loadedRoot = root;
         undoStack = [];
         redoStack = [];
-        expandedNotes = new Set();
-        selectedPageIds = new Set();
         clearRecovery();
         doc = cloneDoc(parsed.outline);
         titleInput.value = doc.title;
@@ -3080,16 +2460,14 @@ export function setupOutlineEditor(
       renderTree();
     } catch (error) {
       if (myVersion !== loadVersion) return;
-      options.reportStatus(`アウトラインを読み込めませんでした: ${String(error)}`, true);
+      options.reportStatus(`マインドマップを読み込めませんでした: ${String(error)}`, true);
     }
   }
 
   return {
     refresh,
     focusFirstInput: () => {
-      const first = treeContainer.querySelector<HTMLInputElement>("input.outline-node-title-input");
-      if (first) first.focus();
-      else titleInput.focus();
+      titleInput.focus();
     },
   };
 }
