@@ -173,6 +173,8 @@ pub fn analyze(
                 .collect();
             if !matched.is_empty() {
                 let paths: Vec<String> = resource.derived.iter().map(|d| d.path.clone()).collect();
+                let primary_path = paths.first().cloned().unwrap_or_default();
+                let can_recapture = resource.recorded || resource.window_recapture.unwrap_or(false);
                 for p in &paths {
                     screenshot_names_for_pages.insert(p.clone(), matched.clone());
                 }
@@ -180,6 +182,8 @@ pub fn analyze(
                     "resource_id": resource.id,
                     "name": resource.name,
                     "paths": paths,
+                    "primary_path": primary_path,
+                    "can_recapture": can_recapture,
                     "matched_ui_elements": matched
                 }));
             }
@@ -273,6 +277,89 @@ pub fn analyze(
         "extracted_tokens": tokens.into_iter().take(40).collect::<Vec<_>>(),
         "impacted_pages": impacted_pages,
         "impacted_screenshots": impacted_screenshots
+    }))
+}
+
+/// Summarize screenshot freshness even when no Git repository is available.
+pub fn freshness_summary(root: &Path) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("プロジェクトのフォルダーが見つかりません。".into());
+    }
+    let config = read_config(root);
+    let pages = task::collect_target_markdown_files(root, &config);
+    let mut page_mtimes: BTreeMap<String, (std::time::SystemTime, String)> = BTreeMap::new();
+    for (page, path) in pages {
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        let Ok(content) = fs::read_to_string(&path) else { continue };
+        page_mtimes.insert(page, (mtime, content));
+    }
+
+    let mut items = Vec::new();
+    let mut recapturable_count = 0usize;
+    let mut stale_count = 0usize;
+
+    if let Ok(resources) = capture_resources::catalog(root) {
+        for resource in resources {
+            let paths: Vec<String> = resource.derived.iter().map(|d| d.path.clone()).collect();
+            let primary_path = paths.first().cloned().unwrap_or_default();
+            let can_recapture = resource.recorded || resource.window_recapture.unwrap_or(false);
+            if can_recapture {
+                recapturable_count += 1;
+            }
+            let img_mtime = if primary_path.is_empty() {
+                None
+            } else {
+                fs::metadata(root.join(&primary_path))
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+            };
+
+            let mut referencing_pages = Vec::new();
+            let mut newer_pages = Vec::new();
+            for (page, (pmtime, content)) in &page_mtimes {
+                let referenced = paths.iter().any(|p| {
+                    let base = Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or(p);
+                    content.contains(base)
+                });
+                if referenced {
+                    referencing_pages.push(page.clone());
+                    if let Some(im) = img_mtime {
+                        if *pmtime > im {
+                            newer_pages.push(page.clone());
+                        }
+                    }
+                }
+            }
+            let is_stale = !newer_pages.is_empty();
+            if is_stale {
+                stale_count += 1;
+            }
+            items.push(json!({
+                "resource_id": resource.id,
+                "name": resource.name,
+                "primary_path": primary_path,
+                "paths": paths,
+                "can_recapture": can_recapture,
+                "referencing_pages": referencing_pages,
+                "newer_pages": newer_pages,
+                "stale": is_stale,
+            }));
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b["stale"]
+            .as_bool()
+            .cmp(&a["stale"].as_bool())
+            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+
+    Ok(json!({
+        "total_screenshots": items.len(),
+        "recapturable_count": recapturable_count,
+        "stale_count": stale_count,
+        "items": items,
     }))
 }
 

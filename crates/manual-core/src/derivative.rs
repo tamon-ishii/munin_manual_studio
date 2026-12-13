@@ -363,6 +363,189 @@ pub fn translation_diff_plan(
     }))
 }
 
+const TRANSLATION_STATE_REL: &str = ".munin/translation-state.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+struct TranslationStateEntry {
+    source_page: String,
+    source_sha256: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+struct TranslationStateFile {
+    #[serde(default)]
+    entries: std::collections::BTreeMap<String, TranslationStateEntry>,
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn load_translation_state(root: &Path) -> TranslationStateFile {
+    let path = root.join(TRANSLATION_STATE_REL);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_translation_state(root: &Path, state: &TranslationStateFile) -> Result<(), String> {
+    let path = root.join(TRANSLATION_STATE_REL);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("設定フォルダーを作成できません: {e}"))?;
+    }
+    let payload = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    fs::write(path, payload).map_err(|e| format!("翻訳状態を保存できません: {e}"))
+}
+
+pub fn translation_dashboard(root: &Path, target_prefix: &str) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("プロジェクトのフォルダーが見つかりません。".into());
+    }
+    let prefix = normalize_rel_path(target_prefix);
+    if prefix.is_empty() || prefix == "." || prefix.contains("..") {
+        return Err("翻訳先フォルダー名（例: en, zh）を指定してください。".into());
+    }
+    let prefix_slash = format!("{prefix}/");
+    let config = read_config(root);
+    let docs_norm = normalize_rel_path(&config.docs);
+    let docs_prefix = if docs_norm.is_empty() || docs_norm == "." {
+        String::new()
+    } else {
+        format!("{docs_norm}/")
+    };
+
+    let files = crate::task::collect_target_markdown_files(root, &config);
+    let state = load_translation_state(root);
+
+    let mut source_pages = Vec::new();
+    let mut all_rel_paths = std::collections::BTreeMap::new();
+    for (page, path) in files {
+        let norm = normalize_rel_path(&page);
+        let rel = if !docs_prefix.is_empty() && norm.starts_with(&docs_prefix) {
+            norm[docs_prefix.len()..].to_string()
+        } else {
+            norm
+        };
+        all_rel_paths.insert(rel.clone(), path.clone());
+        if !rel.starts_with(&prefix_slash) {
+            source_pages.push((rel, path));
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut up_to_date = 0usize;
+    let mut stale = 0usize;
+    let mut untranslated = 0usize;
+
+    for (src_rel, src_path) in source_pages {
+        let target_rel = format!("{prefix_slash}{src_rel}");
+        let src_content = fs::read_to_string(&src_path).unwrap_or_default();
+        let src_hash = sha256_hex(&src_content);
+        let src_mtime = fs::metadata(&src_path).ok().and_then(|m| m.modified().ok());
+
+        let (status, target_exists) = if let Some(dst_path) = all_rel_paths.get(&target_rel) {
+            if let Some(entry) = state.entries.get(&target_rel) {
+                if entry.source_sha256 == src_hash {
+                    up_to_date += 1;
+                    ("up_to_date", true)
+                } else {
+                    stale += 1;
+                    ("stale", true)
+                }
+            } else {
+                let dst_mtime = fs::metadata(dst_path).ok().and_then(|m| m.modified().ok());
+                if src_mtime.is_some() && dst_mtime.is_some() && src_mtime > dst_mtime {
+                    stale += 1;
+                    ("stale", true)
+                } else {
+                    up_to_date += 1;
+                    ("up_to_date", true)
+                }
+            }
+        } else {
+            untranslated += 1;
+            ("untranslated", false)
+        };
+
+        items.push(json!({
+            "source_page": src_rel,
+            "target_page": target_rel,
+            "status": status,
+            "target_exists": target_exists,
+        }));
+    }
+
+    let total = items.len();
+    let coverage_percent = if total == 0 {
+        100
+    } else {
+        ((up_to_date + stale) * 100) / total
+    };
+
+    Ok(json!({
+        "target_prefix": prefix,
+        "total": total,
+        "up_to_date": up_to_date,
+        "stale": stale,
+        "untranslated": untranslated,
+        "coverage_percent": coverage_percent,
+        "items": items,
+    }))
+}
+
+pub fn translation_save(
+    root: &Path,
+    source_page: &str,
+    target_page: &str,
+    content: &str,
+) -> Result<Value, String> {
+    let src_rel = resolve_page_rel(root, source_page);
+    let src_abs = project_path(root, &src_rel)?;
+    let src_content = fs::read_to_string(&src_abs)
+        .map_err(|e| format!("原文を読み込めません ({src_rel}): {e}"))?;
+    let src_hash = sha256_hex(&src_content);
+
+    let config = read_config(root);
+    let docs_norm = normalize_rel_path(&config.docs);
+    let docs_prefix = if docs_norm.is_empty() || docs_norm == "." {
+        String::new()
+    } else {
+        format!("{docs_norm}/")
+    };
+    let clean_target = normalize_rel_path(target_page);
+    let editor_target = if !docs_prefix.is_empty() && clean_target.starts_with(&docs_prefix) {
+        clean_target[docs_prefix.len()..].to_string()
+    } else {
+        clean_target.clone()
+    };
+
+    let _lock = crate::workflow::page_lock(root, &editor_target)?;
+    let existing_rev = crate::editor::read_raw(root, &editor_target)
+        .ok()
+        .map(|d| d.revision);
+    let saved = crate::editor::save(root, &editor_target, content, existing_rev.as_deref())?;
+
+    let mut state = load_translation_state(root);
+    state.entries.insert(
+        editor_target.clone(),
+        TranslationStateEntry {
+            source_page: src_rel,
+            source_sha256: src_hash,
+            updated_at: crate::task::utc_now(),
+        },
+    );
+    save_translation_state(root, &state)?;
+
+    Ok(json!({
+        "saved": true,
+        "target_page": saved.page,
+        "revision": saved.revision,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

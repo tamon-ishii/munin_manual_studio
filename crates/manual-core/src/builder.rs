@@ -22,6 +22,7 @@ pub(crate) enum SiteEngine {
     MkDocs,
     Zensical,
     SingleHtml,
+    SingleHtmlReview,
 }
 
 impl SiteEngine {
@@ -29,7 +30,7 @@ impl SiteEngine {
         match self {
             Self::MkDocs => "mkdocs",
             Self::Zensical => "zensical",
-            Self::SingleHtml => "",
+            Self::SingleHtml | Self::SingleHtmlReview => "",
         }
     }
 }
@@ -532,7 +533,7 @@ pub(crate) fn build_with_engine_in(
     engine: SiteEngine,
     working_directory_override: Option<&str>,
 ) -> Result<String, String> {
-    if engine == SiteEngine::SingleHtml {
+    if matches!(engine, SiteEngine::SingleHtml | SiteEngine::SingleHtmlReview) {
         return build_inner(templates, generated, output_root, draft, root, engine, None);
     }
     let override_working_dir = working_directory_override
@@ -1178,6 +1179,7 @@ fn render_single_html_document(
     staged_markdown: &[String],
     temp_docs: &Path,
     theme_style: Option<&crate::config::HtmlThemeStyle>,
+    review_mode: bool,
 ) -> String {
     let resolved_theme = resolve_html_theme(theme_style);
     let mut page_anchors = BTreeMap::new();
@@ -1232,8 +1234,9 @@ fn render_single_html_document(
         let with_links =
             rewrite_single_html_links(&with_ids, &rel_posix, &page_anchors, &page_headings);
         sections_html.push_str(&format!(
-            "<article class=\"manual-page\" id=\"{}\">\n{}\n</article>\n",
+            "<article class=\"manual-page\" id=\"{}\" data-munin-page=\"{}\">\n{}\n</article>\n",
             escape_html(&item.anchor_id),
+            escape_html(&rel_posix),
             with_links
         ));
     }
@@ -1451,7 +1454,7 @@ fn render_single_html_document(
       {sections}
     </main>
   </div>
-{mermaid_script}</body>
+{mermaid_script}{review_script}</body>
 </html>
 "#,
         lang = escape_html(language),
@@ -1476,6 +1479,11 @@ fn render_single_html_document(
         toc = toc_html,
         sections = sections_html,
         mermaid_script = mermaid_script,
+        review_script = if review_mode {
+            crate::review_comments::review_ui_snippet()
+        } else {
+            ""
+        },
     )
 }
 
@@ -1539,6 +1547,11 @@ fn build_inner(
             &crate::legacy_ai::plain_markdown(&content, Some(generated))
                 .replace("{{BUILD_TIMESTAMP}}", &built_at),
         );
+        let final_page = if let Some(root) = root {
+            crate::snippets::expand_markdown(root, &final_page).content
+        } else {
+            final_page
+        };
         let final_page = if let Some(root) = root {
             stage_page_links(
                 root,
@@ -1642,7 +1655,7 @@ fn build_inner(
 
     let nav_items = resolve_nav_items(&pages, &staged_markdown, &nav_config, root);
 
-    if engine == SiteEngine::SingleHtml {
+    if matches!(engine, SiteEngine::SingleHtml | SiteEngine::SingleHtmlReview) {
         fs::create_dir_all(&temp_site).map_err(|e| e.to_string())?;
         let single_html = render_single_html_document(
             &site_name,
@@ -1652,6 +1665,7 @@ fn build_inner(
             &staged_markdown,
             &temp_docs,
             theme_style.as_ref(),
+            engine == SiteEngine::SingleHtmlReview,
         );
         fs::write(temp_site.join("index.html"), single_html).map_err(|e| e.to_string())?;
         fs::create_dir_all(output_root).map_err(|e| e.to_string())?;
@@ -1668,7 +1682,7 @@ fn build_inner(
     let theme = match engine {
         SiteEngine::MkDocs => format!("  name: {theme_name}\n"),
         SiteEngine::Zensical => "  variant: classic\n".into(),
-        SiteEngine::SingleHtml => unreachable!(),
+        SiteEngine::SingleHtml | SiteEngine::SingleHtmlReview => unreachable!(),
     };
     let (palette_yaml, extra_css_yaml) = if let Some(ref style) = theme_style {
         if !style.is_empty() {

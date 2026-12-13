@@ -60,6 +60,7 @@ import {setupManuscriptOutline} from './manuscriptOutline';
 import {showShortcutHelp} from './shortcutHelp';
 import {sameOwner,type ManuscriptOwner,type ManuscriptToolsOptions} from './manuscriptTools';
 import {setupGlossarySettings} from './glossarySettings';
+import {setupSnippetSettings} from './snippetSettings';
 import {
   extractAiNotes,
   openAiNotesManagerDialog,
@@ -115,11 +116,24 @@ const glossarySettings = setupGlossarySettings({
   getProjectRoot: () => projectRoot,
   reportStatus: (message, isError) => status(message, isError),
 });
-const selectSettingsCategory=setupSettingsTabs({ glossary: [glossarySettings.element] });
+const snippetSettings = setupSnippetSettings({
+  rpc,
+  getProjectRoot: () => projectRoot,
+  insertTextAtCursor: (text) => {
+    if (!documentState || activeImageTab) {
+      status('先に編集する原稿を開いてください。', true);
+      return;
+    }
+    insertDocumentMarkdown(text);
+  },
+  reportStatus: (message, isError) => status(message, isError),
+});
+const selectSettingsCategory=setupSettingsTabs({ glossary: [glossarySettings.element], snippets: [snippetSettings.element] });
 setupShortcutSettings(element('keyboard-shortcut-settings'));
 element('application-settings').addEventListener('click',()=>{
   chooseTab('settings');
   void glossarySettings.reload();
+  void snippetSettings.reload();
 });
 const markitsCaptureKey=input('markits-capture-key');
 markitsCaptureKey.dataset.keyRecorder='all';
@@ -3143,6 +3157,29 @@ element("new-page").addEventListener("click", (event) => {
   if (!projectRoot) { status("先にプロジェクトを開いてください。", true); return; }
   setDialogError("new-page-error");
   if (contextCreateParent !== null) { input('new-page-path').value = contextCreateParent ? contextCreateParent + '/' : ''; input('new-page-title').value = ''; }
+  const tplSelect = element<HTMLSelectElement>("new-page-template");
+  const tplDesc = element("new-page-template-desc");
+  const populateTemplates = (items: Array<{ id: string; name: string; description: string }>) => {
+    const prev = tplSelect.value || "blank";
+    tplSelect.innerHTML = "";
+    for (const item of items) {
+      const opt = document.createElement("option");
+      opt.value = item.id;
+      opt.textContent = item.name;
+      tplSelect.append(opt);
+    }
+    tplSelect.value = items.some((i) => i.id === prev) ? prev : (items[0]?.id || "blank");
+    const current = items.find((i) => i.id === tplSelect.value);
+    tplDesc.textContent = current?.description || "";
+    tplSelect.onchange = () => {
+      const sel = items.find((i) => i.id === tplSelect.value);
+      tplDesc.textContent = sel?.description || "";
+    };
+  };
+  void snippetSettings.reload().then(() => {
+    const items = snippetSettings.getTemplates();
+    if (items.length) populateTemplates(items);
+  });
   element<HTMLDialogElement>("new-page-dialog").showModal(); input("new-page-path").focus();
 });
 const moveTreeFile = setupFileMove({
@@ -3359,7 +3396,14 @@ element("new-page-form").addEventListener("submit", (event) => {
       let page = input("new-page-path").value.trim().replace(/\\/g, "/");
       const docsRoot = `${workspace?.config.docs || "docs"}/`;
       if (page.startsWith(docsRoot)) page = page.slice(docsRoot.length);
-      await rpc("editor-save", { page, json: { content: `# ${input("new-page-title").value.trim()}\n\n`, revision: null } });
+      const title = input("new-page-title").value.trim();
+      const templateId = (document.getElementById("new-page-template") as HTMLSelectElement | null)?.value || "blank";
+      let content = `# ${title}\n\n`;
+      if (templateId !== "blank") {
+        const rendered = JSON.parse(await rpc("templates-render", { json: { id: templateId, title } }));
+        if (typeof rendered.content === "string" && rendered.content.trim()) content = rendered.content;
+      }
+      await rpc("editor-save", { page, json: { content, revision: null } });
       element<HTMLDialogElement>("new-page-dialog").close();
       await refreshWorkspace(); await openPage(page, false); status(`${page}を作成しました。`);
     } catch (error) {
@@ -4035,6 +4079,8 @@ function showSiteBuildRecovery(errorText: string, action: string): void {
 function syncSiteWorkingDirectoryVisibility(): void {
   const selectedEngine = element<HTMLSelectElement>('site-engine').value;
   element('site-working-directory-group').hidden = selectedEngine === 'build-single-html';
+  const reviewGroup = document.getElementById('site-review-mode-group');
+  if (reviewGroup) reviewGroup.hidden = selectedEngine !== 'build-single-html';
 }
 element('site-engine').addEventListener('change', () => {
   const next = element<HTMLSelectElement>('site-engine').value;
@@ -4275,11 +4321,13 @@ element('build-site').addEventListener('click', () => {
       action === 'build-single-html' ? undefined : workingDirectory,
     );
     try {
+      const reviewMode = action === 'build-single-html' && Boolean((document.getElementById('site-review-mode') as HTMLInputElement | null)?.checked);
       await runAction(
         action,
         {
           output,
           ...(workingDirectory && action !== 'build-single-html' ? { working_directory: workingDirectory } : {}),
+          ...(reviewMode ? { json: { review_mode: true } } : {}),
         },
         'site-build-result',
       );
@@ -4298,6 +4346,54 @@ element('build-site').addEventListener('click', () => {
       status(message, true);
     }
   });
+});
+document.getElementById('site-import-review-comments')?.addEventListener('click', () => {
+  if (!projectRoot) { status('先にプロジェクトを開いてください。', true); return; }
+  const { dialog, body } = featureDialog('レビューコメントを取り込む（JSON）');
+  body.innerHTML = `
+    <p class="muted">レビュー用単一HTMLから書き出した <code>munin-review-comments.json</code> を選択するか貼り付けると、各原稿の該当見出し直下に <code>&lt;!-- ai-note: ... --&gt;</code> として取り込みます。</p>
+    <label>JSONファイルを選択
+      <input type="file" id="review-json-file" accept=".json,application/json" />
+    </label>
+    <label>またはJSONを貼り付け
+      <textarea id="review-json-text" rows="8" placeholder='{"reviewer":"QA","comments":[{"page":"index.md","heading":"概要","comment":"..."}]}'></textarea>
+    </label>
+    <p id="review-json-status" class="muted" role="status"></p>
+    <div class="actions">
+      <button type="button" id="review-json-cancel">キャンセル</button>
+      <button type="button" class="primary" id="review-json-apply">コメントを原稿へ取り込む</button>
+    </div>
+  `;
+  const fileInput = body.querySelector<HTMLInputElement>('#review-json-file')!;
+  const textArea = body.querySelector<HTMLTextAreaElement>('#review-json-text')!;
+  const statusEl = body.querySelector<HTMLElement>('#review-json-status')!;
+  fileInput.onchange = async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    textArea.value = await file.text();
+    statusEl.textContent = `${file.name} を読み込みました。`;
+  };
+  body.querySelector<HTMLButtonElement>('#review-json-cancel')!.onclick = () => dialog.close();
+  body.querySelector<HTMLButtonElement>('#review-json-apply')!.onclick = async () => {
+    const raw = textArea.value.trim();
+    if (!raw) { statusEl.textContent = 'JSONを選択または貼り付けてください。'; return; }
+    try {
+      const parsed = JSON.parse(raw);
+      statusEl.textContent = 'コメントを原稿へ取り込んでいます…';
+      const res = JSON.parse(await rpc('review-comments-import', parsed)) as {
+        inserted_count: number;
+        updated_pages: Array<{ page: string; inserted: number }>;
+        skipped: Array<{ page: string; reason: string }>;
+      };
+      const summary = `${res.inserted_count}件のコメントを ${res.updated_pages.length} ページに取り込みました${res.skipped.length ? `（スキップ: ${res.skipped.length}件）` : ''}。`;
+      status(summary);
+      dialog.close();
+      await refreshWorkspace();
+      if (documentState) await openPage(documentState.page, false);
+    } catch (err) {
+      statusEl.textContent = `取り込みに失敗しました: ${String(err)}`;
+    }
+  };
 });
 setBusy(false);
 updateSaveState();

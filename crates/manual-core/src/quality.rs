@@ -719,6 +719,16 @@ pub fn check_page(root: &Path, target_page: Option<&str>) -> Result<Value, Strin
         issues.extend(check_markits_consistency(root, &page, &content, &valid_pngs));
         issues.extend(check_ai_notes(&page, &content));
         issues.extend(glossary::check_text(&page, &content, &glossary_terms));
+        for w in crate::snippets::expand_markdown(root, &content).warnings {
+            issues.push(json!({
+                "page": page,
+                "kind": w.kind,
+                "severity": "warning",
+                "line": w.line,
+                "message": w.message,
+                "snippet": w.name,
+            }));
+        }
     }
 
     let error_count = issues

@@ -2819,6 +2819,268 @@ pub fn apply_generated_pages(
     }))
 }
 
+fn extract_h1_title(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            let t = h1.trim().trim_end_matches('#').trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn collect_outline_page_nodes<'a>(nodes: &'a [OutlineNode], out: &mut Vec<(&'a OutlineNode, String)>, docs_prefix: &str) {
+    for node in nodes {
+        if let Some(raw_page) = node.page.as_deref() {
+            let norm = normalize_rel_path(raw_page);
+            let rel = if !docs_prefix.is_empty() && norm.starts_with(docs_prefix) {
+                norm[docs_prefix.len()..].to_string()
+            } else {
+                norm
+            };
+            if !rel.is_empty() {
+                out.push((node, rel));
+            }
+        }
+        collect_outline_page_nodes(&node.children, out, docs_prefix);
+    }
+}
+
+fn update_outline_titles_from_files(nodes: &mut [OutlineNode], file_titles: &BTreeMap<String, String>, docs_prefix: &str) -> usize {
+    let mut updated = 0usize;
+    for node in nodes.iter_mut() {
+        if let Some(raw_page) = node.page.as_deref() {
+            let norm = normalize_rel_path(raw_page);
+            let rel = if !docs_prefix.is_empty() && norm.starts_with(docs_prefix) {
+                norm[docs_prefix.len()..].to_string()
+            } else {
+                norm
+            };
+            if let Some(file_title) = file_titles.get(&rel) {
+                if !file_title.is_empty() && node.title.trim() != file_title.as_str() {
+                    node.title = file_title.clone();
+                    updated += 1;
+                }
+            }
+        }
+        updated += update_outline_titles_from_files(&mut node.children, file_titles, docs_prefix);
+    }
+    updated
+}
+
+pub fn sync_status(root: &Path) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("プロジェクトのフォルダーが見つかりません。".into());
+    }
+    let config = read_config(root);
+    let docs_norm = normalize_rel_path(&config.docs);
+    let docs_prefix = if docs_norm.is_empty() || docs_norm == "." {
+        String::new()
+    } else {
+        format!("{docs_norm}/")
+    };
+
+    let loaded = read_outline(root)?;
+    let has_outline = loaded["exists"].as_bool() == Some(true);
+    let doc: OutlineDocument = serde_json::from_value(loaded["outline"].clone())
+        .map_err(|e| format!("アウトラインを読み込めません: {e}"))?;
+
+    let mut file_map: BTreeMap<String, String> = BTreeMap::new();
+    for (page, path) in collect_target_markdown_files(root, &config) {
+        let norm = normalize_rel_path(&page);
+        let rel = if !docs_prefix.is_empty() && norm.starts_with(&docs_prefix) {
+            norm[docs_prefix.len()..].to_string()
+        } else {
+            norm
+        };
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        let h1 = extract_h1_title(&content).unwrap_or_else(|| {
+            Path::new(&rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel)
+                .to_string()
+        });
+        file_map.insert(rel, h1);
+    }
+
+    let mut outline_nodes = Vec::new();
+    collect_outline_page_nodes(&doc.nodes, &mut outline_nodes, &docs_prefix);
+
+    let mut tracked_pages = BTreeSet::new();
+    let mut missing_files = Vec::new();
+    let mut title_mismatches = Vec::new();
+
+    for (node, rel) in &outline_nodes {
+        tracked_pages.insert(rel.clone());
+        if let Some(file_title) = file_map.get(rel) {
+            if !file_title.is_empty() && node.title.trim() != file_title.as_str() {
+                title_mismatches.push(json!({
+                    "node_id": node.id,
+                    "page": rel,
+                    "outline_title": node.title,
+                    "file_title": file_title,
+                }));
+            }
+        } else {
+            missing_files.push(json!({
+                "node_id": node.id,
+                "title": node.title,
+                "page": rel,
+                "note": node.note,
+            }));
+        }
+    }
+
+    let mut untracked_pages = Vec::new();
+    for (rel, title) in &file_map {
+        if !tracked_pages.contains(rel) {
+            untracked_pages.push(json!({
+                "page": rel,
+                "title": title,
+            }));
+        }
+    }
+
+    let outline_nav = nav_entries_from_outline(root, &doc);
+    let outline_nav_pages: Vec<String> = outline_nav.iter().map(|n| normalize_rel_path(&n.page)).collect();
+    let current_nav_pages: Vec<String> = config
+        .mkdocs
+        .nav
+        .iter()
+        .filter(|n| !n.hidden)
+        .map(|n| normalize_rel_path(&n.page))
+        .collect();
+    let nav_drift = !outline_nav_pages.is_empty() && outline_nav_pages != current_nav_pages;
+
+    let in_sync = missing_files.is_empty()
+        && untracked_pages.is_empty()
+        && title_mismatches.is_empty()
+        && !nav_drift;
+
+    Ok(json!({
+        "has_outline": has_outline,
+        "in_sync": in_sync,
+        "missing_files": missing_files,
+        "untracked_pages": untracked_pages,
+        "title_mismatches": title_mismatches,
+        "nav_drift": nav_drift,
+        "outline_nav_count": outline_nav_pages.len(),
+        "current_nav_count": current_nav_pages.len(),
+    }))
+}
+
+pub fn sync_apply(root: &Path, mode: &str) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("プロジェクトのフォルダーが見つかりません。".into());
+    }
+    let config = read_config(root);
+    let docs_norm = normalize_rel_path(&config.docs);
+    let docs_prefix = if docs_norm.is_empty() || docs_norm == "." {
+        String::new()
+    } else {
+        format!("{docs_norm}/")
+    };
+    let loaded = read_outline(root)?;
+    let mut doc: OutlineDocument = serde_json::from_value(loaded["outline"].clone())
+        .map_err(|e| format!("アウトラインを読み込めません: {e}"))?;
+
+    match mode {
+        "outline-to-nav" => {
+            let nav_entries = nav_entries_from_outline(root, &doc);
+            if nav_entries.is_empty() {
+                return Err("ナビゲーションへ反映できるページノードがマインドマップにありません。".into());
+            }
+            let _nav_lock = crate::workflow::resource_lock(root, "manual_setting.json")?;
+            let saved = crate::config::save_publication_nav(root, &nav_entries, None)?;
+            Ok(json!({
+                "mode": mode,
+                "synced_nav_count": saved.len(),
+                "status": sync_status(root)?,
+            }))
+        }
+        "files-to-outline" => {
+            let mut file_map: BTreeMap<String, String> = BTreeMap::new();
+            for (page, path) in collect_target_markdown_files(root, &config) {
+                let norm = normalize_rel_path(&page);
+                let rel = if !docs_prefix.is_empty() && norm.starts_with(&docs_prefix) {
+                    norm[docs_prefix.len()..].to_string()
+                } else {
+                    norm
+                };
+                let content = fs::read_to_string(&path).unwrap_or_default();
+                let h1 = extract_h1_title(&content).unwrap_or_else(|| {
+                    Path::new(&rel)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&rel)
+                        .to_string()
+                });
+                file_map.insert(rel, h1);
+            }
+            let mut existing = Vec::new();
+            collect_outline_page_nodes(&doc.nodes, &mut existing, &docs_prefix);
+            let tracked: BTreeSet<String> = existing.into_iter().map(|(_, p)| p).collect();
+
+            let updated_titles = update_outline_titles_from_files(&mut doc.nodes, &file_map, &docs_prefix);
+            let mut added_count = 0usize;
+            for (rel, title) in &file_map {
+                if !tracked.contains(rel) {
+                    doc.nodes.push(OutlineNode {
+                        id: String::new(),
+                        title: title.clone(),
+                        note: String::new(),
+                        kind: "page".to_string(),
+                        page: Some(rel.clone()),
+                        collapsed: false,
+                        status: "done".to_string(),
+                        assets: Vec::new(),
+                        tags: Vec::new(),
+                        style: None,
+                        children: Vec::new(),
+                    });
+                    added_count += 1;
+                }
+            }
+            let saved = save_outline(root, doc, false)?;
+            Ok(json!({
+                "mode": mode,
+                "added_nodes": added_count,
+                "updated_titles": updated_titles,
+                "outline": saved["outline"],
+                "status": sync_status(root)?,
+            }))
+        }
+        "create-missing-files" => {
+            let status = sync_status(root)?;
+            let missing = status["missing_files"].as_array().cloned().unwrap_or_default();
+            let mut created_pages = Vec::new();
+            for item in missing {
+                let Some(page) = item["page"].as_str() else { continue };
+                let title = item["title"].as_str().unwrap_or("新しいページ");
+                let note = item["note"].as_str().unwrap_or("");
+                let clean_page = normalize_outline_page_path(root, page)?;
+                let mut body = format!("# {title}\n\n");
+                if !note.trim().is_empty() {
+                    body.push_str(&format!("<!-- ai-note: {} -->\n\n", note.trim()));
+                }
+                let _lock = crate::workflow::page_lock(root, &clean_page)?;
+                let saved = crate::editor::save(root, &clean_page, &body, None)?;
+                created_pages.push(saved.page);
+            }
+            Ok(json!({
+                "mode": mode,
+                "created_pages": created_pages,
+                "status": sync_status(root)?,
+            }))
+        }
+        _ => Err(format!("未対応の同期モードです: {mode}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

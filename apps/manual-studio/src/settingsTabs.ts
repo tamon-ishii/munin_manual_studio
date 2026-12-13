@@ -1,11 +1,12 @@
-﻿type SettingsCategory = 'appearance' | 'project' | 'text-ai' | 'glossary' | 'capture' | 'html-output' | 'keyboard';
-export function setupSettingsTabs(extraNodes?: { glossary?: Element[] }): (category: SettingsCategory) => void {
+﻿type SettingsCategory = 'appearance' | 'project' | 'text-ai' | 'glossary' | 'snippets' | 'capture' | 'html-output' | 'keyboard';
+export function setupSettingsTabs(extraNodes?: { glossary?: Element[]; snippets?: Element[] }): (category: SettingsCategory) => void {
   const dialog = document.getElementById('panel-settings')!;
   const tabs = document.createElement('div');
   tabs.className = 'settings-category-tabs';
   tabs.setAttribute('role', 'tablist');
   tabs.setAttribute('aria-label', '設定の種類');
   const glossaryNodes = extraNodes?.glossary ?? (document.getElementById('glossary-settings') ? [document.getElementById('glossary-settings')!] : []);
+  const snippetNodes = extraNodes?.snippets ?? (document.getElementById('snippet-settings') ? [document.getElementById('snippet-settings')!] : []);
   const projectNodes = [
     document.getElementById('project-general-settings'),
     document.getElementById('project-brief-settings'),
@@ -19,6 +20,7 @@ export function setupSettingsTabs(extraNodes?: { glossary?: Element[] }): (categ
     {id:'project',label:'プロジェクト',saveMode:'自動保存',nodes:projectNodes},
     {id:'text-ai',label:'文章・図のAI',saveMode:'自動保存',nodes:[document.getElementById('ai-connection-type')!.closest('.card')!]},
     {id:'glossary',label:'用語集',saveMode:'操作ごとに自動保存',nodes:glossaryNodes},
+    {id:'snippets',label:'スニペット・雛形',saveMode:'操作ごとに自動保存',nodes:snippetNodes},
     {id:'capture',label:'撮影',saveMode:'自動保存',nodes:[document.getElementById('markits-shortcut-settings')!]},
     {id:'html-output',label:'HTML出力',saveMode:'ボタンで保存',nodes:[document.getElementById('html-output-settings')!]},
     {id:'keyboard',label:'キーボード',saveMode:'ボタンで保存',nodes:[document.getElementById('keyboard-shortcut-settings')!]},

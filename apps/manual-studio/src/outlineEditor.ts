@@ -266,6 +266,13 @@ export function setupOutlineEditor(
   toolsMenuBtn.textContent = "ツール ▾";
   toolsMenuBtn.title = "テーマ追加・AIたたき台・構成レビュー・テンプレート・原稿取込・Markdown入出力";
 
+  const syncBtn = document.createElement("button");
+  syncBtn.id = "outline-sync-btn";
+  syncBtn.type = "button";
+  syncBtn.textContent = "構成同期…";
+  syncBtn.title = "マインドマップと実ファイル・目次（nav）の差分を確認して双方向同期します";
+  syncBtn.onclick = () => void openSyncDialog();
+
   const saveNowBtn = document.createElement("button");
   saveNowBtn.id = "outline-save-btn";
   saveNowBtn.type = "button";
@@ -348,6 +355,7 @@ export function setupOutlineEditor(
     redoOutlineBtn,
     addPageBtn,
     toolsMenuBtn,
+    syncBtn,
     saveNowBtn,
     aiGenerateAllBtn,
   );
@@ -2418,6 +2426,113 @@ export function setupOutlineEditor(
   undoOutlineBtn.onclick = performUndo;
   redoOutlineBtn.onclick = performRedo;
   aiGenerateAllBtn.onclick = () => void runManuscriptGeneration("all", undefined, true);
+
+  async function openSyncDialog(): Promise<void> {
+    if (!options.getProjectRoot()) {
+      options.reportStatus("先にプロジェクトを開いてください。", true);
+      return;
+    }
+    const { body } = featureDialog("マインドマップ構成の双方向同期");
+    const statusBox = document.createElement("div");
+    statusBox.className = "outline-sync-status-box";
+    statusBox.innerHTML = '<p class="muted">同期状態を確認しています…</p>';
+
+    const actionBar = document.createElement("div");
+    actionBar.className = "actions";
+    const filesToOutlineBtn = document.createElement("button");
+    filesToOutlineBtn.type = "button";
+    filesToOutlineBtn.id = "outline-sync-files-to-outline";
+    filesToOutlineBtn.textContent = "実ファイル → マインドマップへ取り込む";
+
+    const outlineToNavBtn = document.createElement("button");
+    outlineToNavBtn.type = "button";
+    outlineToNavBtn.id = "outline-sync-outline-to-nav";
+    outlineToNavBtn.textContent = "マインドマップ → 目次（nav）へ反映";
+
+    const createMissingBtn = document.createElement("button");
+    createMissingBtn.type = "button";
+    createMissingBtn.id = "outline-sync-create-missing";
+    createMissingBtn.textContent = "未作成ページファイルを生成";
+
+    actionBar.append(filesToOutlineBtn, outlineToNavBtn, createMissingBtn);
+    body.append(statusBox, actionBar);
+
+    const loadStatus = async () => {
+      statusBox.innerHTML = '<p class="muted">同期状態を確認しています…</p>';
+      try {
+        const raw = await options.rpc("outline-sync-status", {});
+        const data = JSON.parse(raw) as {
+          in_sync: boolean;
+          nav_drift: boolean;
+          missing_files: Array<{ node_id: string; title: string; page: string }>;
+          untracked_pages: Array<{ page: string; title: string }>;
+          title_mismatches: Array<{ page: string; outline_title: string; file_title: string }>;
+        };
+        statusBox.innerHTML = "";
+        const banner = document.createElement("p");
+        banner.className = data.in_sync ? "outline-sync-ok" : "outline-sync-warn";
+        banner.textContent = data.in_sync
+          ? "マインドマップ・実ファイル・目次（nav）は一致しています。"
+          : `差分を検出しました（未登録ページ: ${data.untracked_pages.length}件 / 未作成ファイル: ${data.missing_files.length}件 / 見出しズレ: ${data.title_mismatches.length}件 / 目次ズレ: ${data.nav_drift ? "あり" : "なし"}）`;
+        statusBox.append(banner);
+
+        const renderSection = (heading: string, rows: string[]) => {
+          if (!rows.length) return;
+          const h = document.createElement("h4");
+          h.textContent = heading;
+          const ul = document.createElement("ul");
+          ul.className = "outline-sync-list";
+          for (const text of rows) {
+            const li = document.createElement("li");
+            li.textContent = text;
+            ul.append(li);
+          }
+          statusBox.append(h, ul);
+        };
+
+        renderSection(
+          "実ファイルにあるがマインドマップに未登録のページ",
+          data.untracked_pages.map((p) => `${p.page}（${p.title}）`),
+        );
+        renderSection(
+          "マインドマップにあるが未作成のページファイル",
+          data.missing_files.map((p) => `${p.page}（${p.title}）`),
+        );
+        renderSection(
+          "ノード名とファイルのH1見出しが異なるページ",
+          data.title_mismatches.map((m) => `${m.page}: マップ「${m.outline_title}」 ≠ ファイル「${m.file_title}」`),
+        );
+
+        filesToOutlineBtn.disabled = data.untracked_pages.length === 0 && data.title_mismatches.length === 0;
+        outlineToNavBtn.disabled = !data.nav_drift;
+        createMissingBtn.disabled = data.missing_files.length === 0;
+      } catch (err) {
+        statusBox.innerHTML = `<p class="dialog-error">${String(err)}</p>`;
+      }
+    };
+
+    const runSync = async (mode: "files-to-outline" | "outline-to-nav" | "create-missing-files", label: string) => {
+      filesToOutlineBtn.disabled = true;
+      outlineToNavBtn.disabled = true;
+      createMissingBtn.disabled = true;
+      try {
+        await options.rpc("outline-sync-apply", { mode });
+        options.reportStatus(`${label}を完了しました。`);
+        await refresh();
+        await options.refreshWorkspace?.();
+        await loadStatus();
+      } catch (err) {
+        options.reportStatus(String(err), true);
+        await loadStatus();
+      }
+    };
+
+    filesToOutlineBtn.onclick = () => void runSync("files-to-outline", "実ファイルからマインドマップへの同期");
+    outlineToNavBtn.onclick = () => void runSync("outline-to-nav", "マインドマップから目次（nav）への反映");
+    createMissingBtn.onclick = () => void runSync("create-missing-files", "未作成ページファイルの生成");
+
+    void loadStatus();
+  }
 
   async function refresh(): Promise<void> {
     const root = options.getProjectRoot();

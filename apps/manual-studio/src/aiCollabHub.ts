@@ -385,6 +385,105 @@ function populateDerivativePanel(
   };
 }
 
+async function openSideBySideTranslationDialog(
+  sourcePage: string,
+  targetPage: string,
+  targetLanguage: string,
+  options: AiCollabHubOptions,
+  root: string,
+  onSaved: () => Promise<void>,
+): Promise<void> {
+  const { dialog, body } = featureDialog(`並べて翻訳: ${sourcePage} → ${targetPage}`, true);
+  body.innerHTML = `
+    <div class="sbs-translation-grid">
+      <div class="sbs-pane">
+        <div class="sbs-pane-header"><strong>原文</strong> <code>${sourcePage}</code></div>
+        <textarea id="sbs-source-text" class="sbs-textarea" readonly></textarea>
+      </div>
+      <div class="sbs-pane">
+        <div class="sbs-pane-header"><strong>訳文 (${targetLanguage})</strong> <code>${targetPage}</code></div>
+        <textarea id="sbs-target-text" class="sbs-textarea" placeholder="ここに訳文を編集または生成します…"></textarea>
+      </div>
+    </div>
+    <p id="sbs-status" class="muted" role="status">原文と訳文を読み込んでいます…</p>
+    <div class="actions">
+      <button type="button" id="sbs-copy-source">原文を訳文欄へコピー</button>
+      <button type="button" id="sbs-ai-draft">AIで差分翻訳案を作成</button>
+      <button type="button" class="primary" id="sbs-save">訳文を保存して最新として記録</button>
+    </div>
+  `;
+  const srcArea = body.querySelector<HTMLTextAreaElement>("#sbs-source-text")!;
+  const dstArea = body.querySelector<HTMLTextAreaElement>("#sbs-target-text")!;
+  const statusEl = body.querySelector<HTMLElement>("#sbs-status")!;
+
+  try {
+    const srcDoc = JSON.parse(await options.rpc("editor-read", { page: sourcePage }, root)) as { content: string };
+    srcArea.value = srcDoc.content || "";
+    try {
+      const dstDoc = JSON.parse(await options.rpc("editor-read", { page: targetPage }, root)) as { content: string };
+      dstArea.value = dstDoc.content || "";
+      statusEl.textContent = "原文と既存の訳文を読み込みました。";
+    } catch {
+      dstArea.value = "";
+      statusEl.textContent = "訳文ファイルは未作成です。新規に翻訳して保存できます。";
+    }
+  } catch (err) {
+    statusEl.textContent = `読み込みに失敗しました: ${String(err)}`;
+  }
+
+  body.querySelector<HTMLButtonElement>("#sbs-copy-source")!.onclick = () => {
+    dstArea.value = srcArea.value;
+    statusEl.textContent = "原文を訳文欄へコピーしました。";
+  };
+
+  body.querySelector<HTMLButtonElement>("#sbs-ai-draft")!.onclick = async () => {
+    statusEl.textContent = "AIで翻訳案を作成しています…";
+    try {
+      const res = JSON.parse(
+        await options.rpc(
+          "translation-diff-plan",
+          {
+            source_page: sourcePage,
+            target_page: targetPage,
+            target_language: targetLanguage,
+            use_ai: true,
+          },
+          root,
+        ),
+      ) as { proposed_after?: string | null };
+      if (res.proposed_after) {
+        dstArea.value = res.proposed_after;
+        statusEl.textContent = "AI翻訳案を訳文欄へ反映しました。内容を確認して保存してください。";
+      } else {
+        statusEl.textContent = "AI翻訳案を取得できませんでした（AI接続設定を確認してください）。";
+      }
+    } catch (err) {
+      statusEl.textContent = `AI翻訳案の作成に失敗しました: ${String(err)}`;
+    }
+  };
+
+  body.querySelector<HTMLButtonElement>("#sbs-save")!.onclick = async () => {
+    statusEl.textContent = "訳文を保存しています…";
+    try {
+      await options.rpc(
+        "translation-save",
+        {
+          source_page: sourcePage,
+          target_page: targetPage,
+          content: dstArea.value,
+        },
+        root,
+      );
+      options.reportStatus(`訳文 ${targetPage} を保存しました。`);
+      dialog.close();
+      await options.onRefreshWorkspace?.();
+      await onSaved();
+    } catch (err) {
+      statusEl.textContent = `保存に失敗しました: ${String(err)}`;
+    }
+  };
+}
+
 function populateTranslationPanel(
   transPanel: HTMLElement,
   dialog: HTMLDialogElement,
@@ -392,6 +491,23 @@ function populateTranslationPanel(
   root: string,
 ): void {
   transPanel.innerHTML = `
+    <div class="trans-dashboard-section">
+      <div class="ai-hub-form-row">
+        <label>翻訳先フォルダー（言語コード）
+          <input type="text" id="hub-trans-prefix" value="en" placeholder="例: en, zh" />
+        </label>
+        <label>翻訳先言語
+          <input type="text" id="hub-trans-lang" value="English" />
+        </label>
+        <button type="button" class="primary" id="hub-trans-dashboard-refresh">翻訳状況を集計</button>
+      </div>
+      <div id="hub-trans-coverage-wrap" class="trans-coverage-wrap" hidden>
+        <div class="trans-coverage-bar"><div id="hub-trans-coverage-fill" class="trans-coverage-fill"></div></div>
+        <span id="hub-trans-coverage-text" class="muted"></span>
+      </div>
+      <div id="hub-trans-dashboard-list" class="ai-hub-list"></div>
+    </div>
+    <hr class="hub-section-divider" />
     <p class="hub-guide-banner">基準言語ページのGit差分だけを抽出し、翻訳先ページの該当箇所だけを同期します（全文再翻訳で既存訳を壊しません）。</p>
     <div class="ai-hub-form-row">
       <label>基準言語ページ
@@ -404,9 +520,6 @@ function populateTranslationPanel(
     <div class="ai-hub-form-row">
       <label>比較元のコミット（既定: 1つ前の変更 HEAD~1）
         <input type="text" id="hub-trans-base" value="HEAD~1" />
-      </label>
-      <label>翻訳先言語
-        <input type="text" id="hub-trans-lang" value="English" />
       </label>
       <label class="setting-checkbox">
         <input type="checkbox" id="hub-trans-use-ai" />
@@ -421,6 +534,76 @@ function populateTranslationPanel(
       <button type="button" id="hub-trans-apply-diff" hidden>AI翻訳案をDiff確認して反映</button>
     </div>
   `;
+
+  const prefixInput = transPanel.querySelector<HTMLInputElement>("#hub-trans-prefix")!;
+  const langInput = transPanel.querySelector<HTMLInputElement>("#hub-trans-lang")!;
+  const coverageWrap = transPanel.querySelector<HTMLElement>("#hub-trans-coverage-wrap")!;
+  const coverageFill = transPanel.querySelector<HTMLElement>("#hub-trans-coverage-fill")!;
+  const coverageText = transPanel.querySelector<HTMLElement>("#hub-trans-coverage-text")!;
+  const dashList = transPanel.querySelector<HTMLElement>("#hub-trans-dashboard-list")!;
+
+  const loadTranslationDashboard = async () => {
+    const prefix = prefixInput.value.trim() || "en";
+    dashList.innerHTML = '<p class="muted">翻訳状況を集計しています…</p>';
+    try {
+      const data = JSON.parse(
+        await options.rpc("translation-dashboard", { target_prefix: prefix }, root),
+      ) as {
+        total: number;
+        up_to_date: number;
+        stale: number;
+        untranslated: number;
+        coverage_percent: number;
+        items: Array<{
+          source_page: string;
+          target_page: string;
+          status: "up_to_date" | "stale" | "untranslated";
+          target_exists: boolean;
+        }>;
+      };
+      coverageWrap.hidden = false;
+      coverageFill.style.width = `${data.coverage_percent}%`;
+      coverageText.textContent = `カバー率 ${data.coverage_percent}%（最新: ${data.up_to_date} / 要再翻訳: ${data.stale} / 未翻訳: ${data.untranslated}）`;
+      dashList.replaceChildren();
+      if (!data.items.length) {
+        dashList.innerHTML = '<p class="muted">翻訳対象となる原文ページがありません。</p>';
+        return;
+      }
+      for (const item of data.items) {
+        const card = document.createElement("div");
+        card.className = "ai-hub-card trans-item-row";
+        const info = document.createElement("div");
+        const badge = document.createElement("span");
+        badge.className = `trans-status-badge trans-status-${item.status}`;
+        badge.textContent =
+          item.status === "up_to_date" ? "最新" : item.status === "stale" ? "要再翻訳" : "未翻訳";
+        const label = document.createElement("span");
+        label.textContent = ` ${item.source_page} → ${item.target_page}`;
+        info.append(badge, label);
+
+        const sbsBtn = document.createElement("button");
+        sbsBtn.type = "button";
+        sbsBtn.textContent = "並べて翻訳";
+        sbsBtn.onclick = () =>
+          void openSideBySideTranslationDialog(
+            item.source_page,
+            item.target_page,
+            langInput.value.trim() || "English",
+            options,
+            root,
+            loadTranslationDashboard,
+          );
+        card.append(info, sbsBtn);
+        dashList.append(card);
+      }
+    } catch (err) {
+      dashList.innerHTML = `<p class="dialog-error">${String(err)}</p>`;
+    }
+  };
+
+  transPanel.querySelector<HTMLButtonElement>("#hub-trans-dashboard-refresh")!.onclick = () =>
+    void loadTranslationDashboard();
+  void loadTranslationDashboard();
 
   const allPages = options.getPages();
   const transSrcSelect = transPanel.querySelector<HTMLSelectElement>("#hub-trans-source")!;
@@ -670,6 +853,50 @@ function populateFactCheckPanel(
   };
 }
 
+function openVisualDiffModal(title: string, beforeDataUrl: string, afterDataUrl: string): void {
+  const { dialog, body } = featureDialog(title, true);
+  const container = document.createElement("div");
+  container.className = "visual-diff-container";
+  container.innerHTML = `
+    <div class="visual-diff-stage">
+      <img class="visual-diff-img visual-diff-after" alt="更新後" />
+      <div class="visual-diff-before-wrap">
+        <img class="visual-diff-img visual-diff-before" alt="更新前" />
+      </div>
+      <div class="visual-diff-divider"></div>
+    </div>
+    <label class="visual-diff-slider-label">
+      <span>更新前</span>
+      <input type="range" class="visual-diff-range" min="0" max="100" value="50" />
+      <span>更新後</span>
+    </label>
+  `;
+  const beforeImg = container.querySelector<HTMLImageElement>(".visual-diff-before")!;
+  const afterImg = container.querySelector<HTMLImageElement>(".visual-diff-after")!;
+  const beforeWrap = container.querySelector<HTMLElement>(".visual-diff-before-wrap")!;
+  const divider = container.querySelector<HTMLElement>(".visual-diff-divider")!;
+  const range = container.querySelector<HTMLInputElement>(".visual-diff-range")!;
+  beforeImg.src = beforeDataUrl;
+  afterImg.src = afterDataUrl;
+  const applySplit = () => {
+    const pct = Number(range.value);
+    beforeWrap.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+    divider.style.left = `${pct}%`;
+  };
+  range.addEventListener("input", applySplit);
+  applySplit();
+
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "primary";
+  closeBtn.textContent = "閉じる";
+  closeBtn.onclick = () => dialog.close();
+  actions.append(closeBtn);
+  body.append(container, actions);
+}
+
 function populateImpactPanel(
   impactPanel: HTMLElement,
   dialog: HTMLDialogElement,
@@ -677,6 +904,18 @@ function populateImpactPanel(
   root: string,
 ): void {
   impactPanel.innerHTML = `
+    <div class="freshness-section">
+      <div class="freshness-header">
+        <strong>撮影画像の鮮度ダッシュボード</strong>
+        <div class="actions">
+          <button type="button" id="hub-freshness-refresh">鮮度を再確認</button>
+          <button type="button" class="primary" id="hub-freshness-recapture-selected" disabled>選択画像を順番に再撮影</button>
+        </div>
+      </div>
+      <p id="hub-freshness-summary" class="muted" role="status">鮮度を集計しています…</p>
+      <div id="hub-freshness-list" class="ai-hub-list"></div>
+    </div>
+    <hr class="hub-section-divider" />
     <p class="hub-guide-banner">対象アプリリポジトリのGit差分から、変更されたUI文言・識別子と影響を受けるマニュアルページ・再撮影候補を抽出します。</p>
     <div class="ai-hub-form-row">
       <label>対象アプリのリポジトリパス
@@ -693,6 +932,115 @@ function populateImpactPanel(
     <p id="hub-impact-status" class="muted" role="status"></p>
     <div id="hub-impact-list" class="ai-hub-list"></div>
   `;
+
+  const freshnessSummaryEl = impactPanel.querySelector<HTMLElement>("#hub-freshness-summary")!;
+  const freshnessListEl = impactPanel.querySelector<HTMLElement>("#hub-freshness-list")!;
+  const recaptureSelectedBtn = impactPanel.querySelector<HTMLButtonElement>("#hub-freshness-recapture-selected")!;
+  const selectedIds = new Map<string, { name: string; primary_path: string }>();
+
+  const updateBatchButton = () => {
+    recaptureSelectedBtn.disabled = selectedIds.size === 0;
+    recaptureSelectedBtn.textContent = selectedIds.size
+      ? `選択した ${selectedIds.size} 件を順番に再撮影`
+      : "選択画像を順番に再撮影";
+  };
+
+  const loadImageDataUrl = async (relPath: string): Promise<string> => {
+    if (!relPath) return "";
+    try {
+      const raw = await options.rpc("resource-preview", { path: relPath }, root);
+      const parsed = JSON.parse(raw) as { data_url?: string };
+      return parsed.data_url || "";
+    } catch {
+      return "";
+    }
+  };
+
+  const runBatchRecapture = async () => {
+    if (!selectedIds.size) return;
+    const targets = [...selectedIds.entries()];
+    recaptureSelectedBtn.disabled = true;
+    let done = 0;
+    for (const [id, info] of targets) {
+      freshnessSummaryEl.textContent = `再撮影中 (${done + 1}/${targets.length}): ${info.name}…`;
+      const beforeUrl = await loadImageDataUrl(info.primary_path);
+      try {
+        await options.rpc("capture-resources-recapture", { json: { id } }, root);
+        done += 1;
+        const afterUrl = await loadImageDataUrl(info.primary_path);
+        if (beforeUrl && afterUrl) {
+          openVisualDiffModal(`視覚Diff確認: ${info.name}`, beforeUrl, afterUrl);
+        }
+      } catch (err) {
+        options.reportStatus(`「${info.name}」の再撮影に失敗しました: ${String(err)}`, true);
+      }
+    }
+    options.reportStatus(`${done}/${targets.length} 件の再撮影を完了しました。`);
+    selectedIds.clear();
+    updateBatchButton();
+    await loadFreshness();
+    await options.onRefreshWorkspace?.();
+  };
+
+  recaptureSelectedBtn.onclick = () => void runBatchRecapture();
+
+  const loadFreshness = async () => {
+    freshnessSummaryEl.textContent = "撮影画像の鮮度を集計しています…";
+    freshnessListEl.replaceChildren();
+    selectedIds.clear();
+    updateBatchButton();
+    try {
+      const data = JSON.parse(await options.rpc("freshness-summary", {}, root)) as {
+        total_screenshots: number;
+        recapturable_count: number;
+        stale_count: number;
+        items: Array<{
+          resource_id: string;
+          name: string;
+          primary_path: string;
+          can_recapture: boolean;
+          referencing_pages: string[];
+          newer_pages: string[];
+          stale: boolean;
+        }>;
+      };
+      freshnessSummaryEl.textContent = `登録スクショ ${data.total_screenshots}件 / 再撮影可能 ${data.recapturable_count}件 / 原稿より古い画像 ${data.stale_count}件`;
+      if (!data.items.length) {
+        const empty = document.createElement("p");
+        empty.className = "muted";
+        empty.textContent = "撮影リソースはまだ登録されていません。";
+        freshnessListEl.append(empty);
+        return;
+      }
+      for (const item of data.items.slice(0, 20)) {
+        const card = document.createElement("div");
+        card.className = `ai-hub-card${item.stale ? " freshness-stale-card" : ""}`;
+        const row = document.createElement("div");
+        row.className = "freshness-item-row";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.disabled = !item.can_recapture;
+        cb.onchange = () => {
+          if (cb.checked) selectedIds.set(item.resource_id, { name: item.name, primary_path: item.primary_path });
+          else selectedIds.delete(item.resource_id);
+          updateBatchButton();
+        };
+        const label = document.createElement("span");
+        label.className = "freshness-item-label";
+        const badge = item.stale ? "【要確認: 原稿が更新済】" : "【最新】";
+        label.textContent = `${badge} ${item.name}（参照原稿: ${item.referencing_pages.length}件${item.can_recapture ? " / 再撮影可" : ""}）`;
+        row.append(cb, label);
+        card.append(row);
+        freshnessListEl.append(card);
+      }
+    } catch (err) {
+      freshnessSummaryEl.textContent = `鮮度の集計に失敗しました: ${String(err)}`;
+    }
+  };
+
+  impactPanel.querySelector<HTMLButtonElement>("#hub-freshness-refresh")!.onclick = () => void loadFreshness();
+  void loadFreshness();
+
   const impactRepoInput = impactPanel.querySelector<HTMLInputElement>("#hub-impact-repo")!;
   impactRepoInput.value = options.getWorkingDirectory() || root;
   const impactBrowseBtn = impactPanel.querySelector<HTMLButtonElement>("#hub-impact-repo-browse")!;
@@ -740,6 +1088,8 @@ function populateImpactPanel(
         impacted_screenshots: Array<{
           resource_id: string;
           name: string;
+          primary_path?: string;
+          can_recapture?: boolean;
           matched_ui_elements: string[];
         }>;
       };
@@ -791,7 +1141,20 @@ function populateImpactPanel(
       for (const shot of res.impacted_screenshots) {
         const card = document.createElement("div");
         card.className = "ai-hub-card";
-        card.textContent = `関連撮影画像: ${shot.name}（一致UI要素: ${shot.matched_ui_elements.join(", ")}）— 画面変更があれば再撮影を検討してください。`;
+        const row = document.createElement("div");
+        row.className = "freshness-item-row";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.disabled = !shot.can_recapture;
+        cb.onchange = () => {
+          if (cb.checked) selectedIds.set(shot.resource_id, { name: shot.name, primary_path: shot.primary_path || "" });
+          else selectedIds.delete(shot.resource_id);
+          updateBatchButton();
+        };
+        const text = document.createElement("span");
+        text.textContent = `関連撮影画像: ${shot.name}（一致UI要素: ${shot.matched_ui_elements.join(", ")}）`;
+        row.append(cb, text);
+        card.append(row);
         listEl.append(card);
       }
     } catch (error) {

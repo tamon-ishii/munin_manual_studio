@@ -280,8 +280,9 @@ pub fn save_asset(root: &Path, target_path: &str, data: &str) -> Result<SavedAss
 
 pub fn render_html(root: &Path, page: &str, content: &str) -> Result<String, String> {
     document_path(root, page)?;
+    let expanded = crate::snippets::expand_markdown(root, content).content;
     let mut body = String::new();
-    html::push_html(&mut body, crate::gfm::events(content).into_iter());
+    html::push_html(&mut body, crate::gfm::events(&expanded).into_iter());
     // srcdoc resolves ordinary hrefs against the app URL. Keep links inert until
     // the parent installs its navigation handler (iframe load can be delayed).
     static ANCHOR_TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||

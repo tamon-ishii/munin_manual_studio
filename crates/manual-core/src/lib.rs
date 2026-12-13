@@ -49,6 +49,9 @@ mod image_generation;
 mod markits_scene;
 pub mod resources;
 mod resource_index;
+pub mod review_comments;
+pub mod snippets;
+pub mod templates;
 pub mod task;
 pub mod window_capture;
 pub mod workflow;
@@ -110,6 +113,16 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
         if !root.is_dir() { return Err("プロジェクトがありません。".into()); }
         let raw=options.iter().find(|(k,_)|*k=="--json").map(|(_,v)|*v).unwrap_or("{}");
         return capture_resources::rpc(root,action,&serde_json::from_str(raw).map_err(|e|e.to_string())?);
+    }
+    if action.starts_with("snippets-") {
+        if !root.is_dir() { return Err("プロジェクトがありません。".into()); }
+        let raw=options.iter().find(|(k,_)|*k=="--json").map(|(_,v)|*v).unwrap_or("{}");
+        return snippets::rpc(root,action,&serde_json::from_str(raw).map_err(|e|e.to_string())?);
+    }
+    if action.starts_with("templates-") {
+        if !root.is_dir() { return Err("プロジェクトがありません。".into()); }
+        let raw=options.iter().find(|(k,_)|*k=="--json").map(|(_,v)|*v).unwrap_or("{}");
+        return templates::rpc(root,action,&serde_json::from_str(raw).map_err(|e|e.to_string())?);
     }
     let allowed = [
         "document-review-capabilities",
@@ -616,8 +629,13 @@ fn run_inner(root: &Path, action: &str, options: &[(&str, &str)]) -> Result<Stri
         }
         "template-guide" => Ok(crate::rich_template::guide().to_string()),
         "build" | "build-mkdocs" | "build-zensical" | "build-single-html" => {
+            let review_mode = serde_json::from_str::<serde_json::Value>(json_opt.unwrap_or("{}"))
+                .ok()
+                .and_then(|v| v["review_mode"].as_bool())
+                .unwrap_or(false);
             let engine = match action {
                 "build-zensical" => builder::SiteEngine::Zensical,
+                "build-single-html" if review_mode => builder::SiteEngine::SingleHtmlReview,
                 "build-single-html" => builder::SiteEngine::SingleHtml,
                 _ => builder::SiteEngine::MkDocs,
             };
@@ -899,6 +917,23 @@ pub fn request(request: serde_json::Value) -> Result<String, String> {
     let _early_timeout_scope = agent::request_timeout(early_timeout);
     let workflow_result = match action {
         "outline-read" => Some(outline_authoring::read_outline(project)),
+        "outline-sync-status" => Some(outline_authoring::sync_status(project)),
+        "outline-sync-apply" => Some(outline_authoring::sync_apply(
+            project,
+            options["mode"].as_str().unwrap_or("outline-to-nav"),
+        )),
+        "freshness-summary" => Some(impact_analyzer::freshness_summary(project)),
+        "review-comments-import" => Some(review_comments::import_comments(project, &options)),
+        "translation-dashboard" => Some(derivative::translation_dashboard(
+            project,
+            options["target_prefix"].as_str().unwrap_or("en"),
+        )),
+        "translation-save" => Some(derivative::translation_save(
+            project,
+            options["source_page"].as_str().unwrap_or(""),
+            options["target_page"].as_str().unwrap_or(""),
+            options["content"].as_str().unwrap_or(""),
+        )),
         "outline-save" => Some({
             let doc: outline_authoring::OutlineDocument =
                 serde_json::from_value(options["outline"].clone())
